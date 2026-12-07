@@ -106,6 +106,9 @@ impl Effects {
                 );
             }
         }
+        // Frequency zero is the title's silence convention: ps5_trigger::encode
+        // releases these effects as well. Xbox cannot reproduce their frequency,
+        // but must not turn a silent/released effect into continuous vibration.
         self.effects[side] = match effect {
             Trigger::Vibration {
                 amplitude,
@@ -116,6 +119,25 @@ impl Effects {
                 frequency,
                 amplitudes,
             } if frequency != 0 && amplitudes != [0; 10] => Some(effect),
+            Trigger::Feedback { position, strength } if strength != 0 => {
+                let mut strengths = [0; 10];
+                strengths[usize::from(position.min(9))..].fill(strength.min(8));
+                Some(Trigger::MultiFeedback(strengths))
+            }
+            Trigger::Slope { start, end, start_strength, end_strength }
+                if start_strength != 0 || end_strength != 0 => {
+                // Match the existing PS5 resistance profile, then use the same
+                // position/fade mapping as MultiFeedback on the Xbox motors.
+                let start = start.min(8);
+                let end = end.clamp(start + 1, 9);
+                let slope = (f32::from(end_strength) - f32::from(start_strength)) / f32::from(end - start);
+                let strengths = std::array::from_fn(|zone| {
+                    if zone < usize::from(start) { 0 }
+                    else if zone > usize::from(end) { end_strength.min(8) }
+                    else { (f32::from(start_strength) + slope * (zone as f32 - f32::from(start))).round().clamp(0.0, 8.0) as u8 }
+                });
+                Some(Trigger::MultiFeedback(strengths))
+            }
             Trigger::MultiFeedback(strengths) if strengths != [0; 10] => Some(effect),
             Trigger::Weapon { strength, .. } if strength != 0 => Some(effect),
             _ => None,
@@ -209,7 +231,7 @@ mod tests {
             },
             false,
         );
-        assert_eq!(effects.levels([i16::MAX; 2]), [0; 2]);
+        assert_eq!(effects.levels([i16::MAX; 2]), [0, u16::MAX]);
 
         effects.capture(10, 0, vibration, false);
         effects.select(None);
@@ -289,12 +311,69 @@ mod tests {
     }
 
     #[test]
+    fn single_feedback_uses_the_multi_feedback_curve_and_preserves_the_other_side() {
+        for position in [0u8, 4, 9, 255] {
+            for strength in [0u8, 1, 4, 8, 255] {
+                let mut got = Effects { enabled: true, pad: Some((10, 0)), ..Effects::default() };
+                let mut reference = Effects { enabled: true, pad: Some((10, 0)), ..Effects::default() };
+                let mut zones = [0; 10];
+                zones[usize::from(position.min(9))..].fill(strength.min(8));
+                for effects in [&mut got, &mut reference] {
+                    effects.capture(10, 1, Trigger::MultiFeedback([4; 10]), false);
+                }
+                got.capture(10, 0, Trigger::Feedback { position, strength }, false);
+                reference.capture(10, 0, Trigger::MultiFeedback(zones), false);
+                for axis in [i16::MIN, 0, 1600, 2600, 3277, 13106, 13107, 16384, 29490, 31129, i16::MAX] {
+                    assert_eq!(got.levels([axis, i16::MAX]), reference.levels([axis, i16::MAX]),
+                               "position={position} strength={strength} axis={axis}");
+                    assert_eq!(got.levels([axis, i16::MAX])[1], u16::MAX / 2);
+                }
+                got.capture(10, 0, Trigger::Off, false);
+                assert_eq!(got.levels([i16::MAX; 2]), [0, u16::MAX / 2]);
+            }
+        }
+        let mut effects = Effects { enabled: true, pad: Some((10, 0)), ..Effects::default() };
+        effects.capture(10, 0, Trigger::Feedback { position: 0, strength: 8 }, false);
+        assert_eq!(effects.levels([0, 0]), [0; 2]);
+        assert_eq!(effects.levels([1600, 0]), [0; 2]);
+        assert!((1..u16::MAX).contains(&effects.levels([2600, 0])[0]));
+        assert_eq!(effects.levels([3277, 0]), [u16::MAX, 0]);
+        effects.capture(10, 0, Trigger::Feedback { position: 4, strength: 8 }, false);
+        assert_eq!(effects.levels([11468, 0]), [0; 2]);
+        assert!((1..u16::MAX).contains(&effects.levels([13107, 0])[0]));
+        assert_eq!(effects.levels([14746, 0]), [u16::MAX, 0]);
+    }
+
+    #[test]
+    fn slope_resistance_rises_falls_clamps_and_releases() {
+        for (start, end, from, to, zones) in [
+            (2, 6, 2, 6, [0, 0, 2, 3, 4, 5, 6, 6, 6, 6]),
+            (2, 6, 6, 2, [0, 0, 6, 5, 4, 3, 2, 2, 2, 2]),
+            (255, 0, 255, 0, [0, 0, 0, 0, 0, 0, 0, 0, 8, 0]),
+            (0, 9, 0, 0, [0; 10]),
+        ] {
+            let mut effects = Effects { enabled: true, pad: Some((10, 0)), ..Effects::default() };
+            effects.capture(10, 0, Trigger::Slope { start, end, start_strength: from, end_strength: to }, false);
+            let mut expected = Effects { enabled: true, pad: Some((10, 0)), ..Effects::default() };
+            expected.capture(10, 0, Trigger::MultiFeedback(zones), false);
+            for axis in [i16::MIN, 0, 1600, 2600, 8192, 13107, 22937, 31129, i16::MAX] {
+                assert_eq!(effects.levels([axis, 0]), expected.levels([axis, 0]));
+            }
+            effects.capture(10, 0, Trigger::Off, false);
+            assert_eq!(effects.levels([i16::MAX; 2]), [0; 2]);
+        }
+    }
+
+    #[test]
     fn zero_frequency_is_silent() {
         let mut effects = Effects {
             enabled: true,
             pad: Some((10, 0)),
             ..Effects::default()
         };
+        effects.capture(10, 0, Trigger::MultiFeedback([8; 10]), false);
+        effects.capture(10, 1, Trigger::MultiFeedback([8; 10]), false);
+        assert_eq!(effects.levels([i16::MAX; 2]), [u16::MAX; 2]);
         effects.capture(
             10,
             0,
