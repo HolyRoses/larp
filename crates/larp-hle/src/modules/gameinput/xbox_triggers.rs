@@ -36,7 +36,8 @@ pub(super) static EFFECTS: LazyLock<Mutex<Effects>> = LazyLock::new(|| {
 #[derive(Default)]
 pub(super) struct Effects {
     enabled: bool,
-    pad: Option<u32>,
+    /// SDL joystick ID and the corresponding GameInput slot.
+    pad: Option<(u32, usize)>,
     effects: [Option<Trigger>; 2],
     logged: [bool; 2],
     last_logged_effect: [Option<Trigger>; 2],
@@ -52,10 +53,14 @@ impl Effects {
     }
 
     pub(super) fn pad(&self) -> Option<u32> {
-        self.pad
+        self.pad.map(|(id, _)| id)
     }
 
-    pub(super) fn select(&mut self, pad: Option<u32>) {
+    pub(super) fn slot(&self) -> Option<usize> {
+        self.pad.map(|(_, slot)| slot)
+    }
+
+    pub(super) fn select(&mut self, pad: Option<(u32, usize)>) {
         if self.pad != pad {
             self.pad = pad;
             self.effects = [None; 2];
@@ -64,7 +69,7 @@ impl Effects {
     }
 
     pub(super) fn capture(&mut self, id: u32, side: usize, effect: Trigger, log: bool) {
-        if self.pad != Some(id) {
+        if self.pad() != Some(id) {
             return;
         }
         if log {
@@ -163,7 +168,7 @@ mod tests {
             amplitudes: [0, 0, 0, 0, 0, 4, 0, 0, 0, 8],
         };
 
-        effects.select(Some(10));
+        effects.select(Some((10, 0)));
         effects.capture(10, 0, vibration, false);
         effects.capture(10, 1, multi, false);
         assert_eq!(effects.levels([13106, 16384]), [0, u16::MAX / 2]);
@@ -185,7 +190,7 @@ mod tests {
 
         effects.capture(10, 0, vibration, false);
         effects.select(None);
-        effects.select(Some(11));
+        effects.select(Some((11, 0)));
         effects.capture(10, 0, vibration, false);
         assert_eq!(effects.levels([i16::MAX; 2]), [0; 2]);
     }
@@ -194,7 +199,7 @@ mod tests {
     fn resistance_drives_each_motor_in_its_zones_until_off() {
         let mut effects = Effects {
             enabled: true,
-            pad: Some(10),
+            pad: Some((10, 0)),
             ..Effects::default()
         };
         let mut feedback = [0; 16];
@@ -226,7 +231,7 @@ mod tests {
     fn multi_feedback_does_not_vibrate_at_rest() {
         let mut effects = Effects {
             enabled: true,
-            pad: Some(10),
+            pad: Some((10, 0)),
             ..Effects::default()
         };
         effects.capture(10, 0, Trigger::MultiFeedback([1; 10]), false);
@@ -239,7 +244,7 @@ mod tests {
     #[test]
     fn live_switch_mutes_output_and_tracks_off_while_muted() {
         let mut effects = Effects {
-            pad: Some(10),
+            pad: Some((10, 0)),
             ..Effects::default()
         };
         let weapon = Trigger::Weapon {
@@ -264,7 +269,7 @@ mod tests {
     fn zero_frequency_is_silent() {
         let mut effects = Effects {
             enabled: true,
-            pad: Some(10),
+            pad: Some((10, 0)),
             ..Effects::default()
         };
         effects.capture(
