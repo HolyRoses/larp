@@ -436,10 +436,12 @@ fn per_trigger(built: Triggers, levels: Triggers) -> Triggers {
 #[cfg(any(windows, test))]
 const RESEND_MS: u64 = 250;
 
-/// The longest pause between tries: each report in a row that does not go
-/// out doubles the pause, from [`RESEND_MS`] up to this, so a pad that
-/// reads but takes no output report costs its reader one write's wait
-/// every few seconds and not twice a second. One that goes out ends it.
+/// The longest pause between tries of the same report: each time in a row
+/// it does not go out doubles the pause, from [`RESEND_MS`] up to this, so
+/// a pad that reads but takes no output report costs its reader one
+/// write's wait every few seconds and not twice a second. One that goes
+/// out ends it, and so does the title wanting something else, which waits
+/// [`RESEND_MS`] only.
 #[cfg(any(windows, test))]
 const RESEND_MOST_MS: u64 = 4000;
 
@@ -455,9 +457,23 @@ struct Held {
     motors: (u16, u16),
     triggers: Triggers,
     lightbar: Option<[u8; 3]>,
-    /// Set by a report that did not go out: no other before this.
-    retry: Option<std::time::Instant>,
-    /// The reports in a row that did not go out.
+    /// The last report, if it did not go out.
+    failed: Option<Failed>,
+}
+
+/// What a pad is asked to hold: motor speeds, trigger effects, lightbar.
+#[cfg(any(windows, test))]
+type Target = ((u16, u16), Triggers, Option<[u8; 3]>);
+
+/// A report that did not go out: when, what it asked for, and how many
+/// reports asking for the same in a row have failed, it among them. The
+/// growing pause is for that same report tried again; once the title
+/// wants something else, the short pause is all that is waited.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Failed {
+    at: std::time::Instant,
+    target: Target,
     failures: u32,
 }
 
@@ -475,8 +491,7 @@ impl Held {
                 right: [0xFF; 11],
             },
             lightbar: None,
-            retry: None,
-            failures: 0,
+            failed: None,
         }
     }
 
@@ -489,6 +504,9 @@ impl Held {
 
     /// Whether the pad is owed a report now: what is wanted is not what it
     /// holds, and the pause after a report that did not go out is over.
+    /// That pause grows only for the report that failed: something else
+    /// wanted since waits the short one, counted from the same failure, so
+    /// it is not held behind a pause earned by a report nobody wants now.
     fn owes(
         &self,
         motors: (u16, u16),
@@ -499,7 +517,11 @@ impl Held {
         let differs = motors != self.motors
             || triggers != self.triggers
             || (lightbar.is_some() && lightbar != self.lightbar);
-        differs && self.retry.is_none_or(|at| now >= at)
+        differs
+            && self.failed.is_none_or(|failed| {
+                let same = failed.target == (motors, triggers, lightbar);
+                now >= failed.at + Self::pause(if same { failed.failures } else { 1 })
+            })
     }
 
     /// A report with these was written: `ok` if it went out.
@@ -516,12 +538,17 @@ impl Held {
                 motors,
                 triggers,
                 lightbar,
-                retry: None,
-                failures: 0,
+                failed: None,
             };
         } else {
-            self.failures = self.failures.saturating_add(1);
-            self.retry = Some(now + Self::pause(self.failures));
+            let target = (motors, triggers, lightbar);
+            // Counted on from the last failure only if it asked the same.
+            let before = self.failed.filter(|failed| failed.target == target);
+            self.failed = Some(Failed {
+                at: now,
+                target,
+                failures: before.map_or(1, |failed| failed.failures.saturating_add(1)),
+            });
         }
     }
 }
@@ -2212,7 +2239,7 @@ mod tests {
     /// report, not left running until the title next changes them.
     #[test]
     fn a_report_that_did_not_go_out_is_sent_again() {
-        use super::{Held, RESEND_MS, Triggers};
+        use super::{RESEND_MS, Triggers};
         use std::time::{Duration, Instant};
         let start = Instant::now();
         let released = Triggers::default();
@@ -2260,11 +2287,42 @@ mod tests {
         assert!(held.owes((0, 0), released, None, now + ms(RESEND_MS)));
     }
 
+    /// What the title wants next is not held behind the long pause earned
+    /// by a report it no longer wants: it waits the short pause at most.
+    #[test]
+    fn a_new_target_does_not_wait_out_the_pause_of_the_one_that_failed() {
+        use super::{Held, RESEND_MS, Triggers};
+        use std::time::{Duration, Instant};
+        let ms = Duration::from_millis;
+        let released = Triggers::default();
+        let (a, b) = ((0x8000, 0x8000), (0x1000, 0));
+        let mut now = Instant::now();
+        let mut held = Held::new();
+        held.wrote(true, (0, 0), released, None, now);
+        // A fails four times in a row: its next try is 2 s away.
+        for pause in [RESEND_MS, 2 * RESEND_MS, 4 * RESEND_MS] {
+            held.wrote(false, a, released, None, now);
+            now += ms(pause);
+        }
+        held.wrote(false, a, released, None, now);
+        assert!(!held.owes(a, released, None, now + ms(8 * RESEND_MS - 1)), "A: the long pause");
+        // The title now wants B: owed after the short pause, not A's.
+        assert!(!held.owes(b, released, None, now + ms(RESEND_MS - 1)));
+        assert!(held.owes(b, released, None, now + ms(RESEND_MS)), "B is not behind A's pause");
+        // B failing starts its own count, and A's is gone with it.
+        now += ms(RESEND_MS);
+        held.wrote(false, b, released, None, now);
+        assert!(held.owes(b, released, None, now + ms(RESEND_MS)));
+        assert!(held.owes(a, released, None, now + ms(RESEND_MS)));
+        // Wanting what the pad already holds owes nothing, whatever failed.
+        assert!(!held.owes((0, 0), released, None, now + ms(RESEND_MS)));
+    }
+
     /// A new connection is owed the release of both triggers, and keeps
     /// being owed it while that report does not go out.
     #[test]
     fn a_new_pad_is_owed_the_release_of_its_triggers_until_it_takes_it() {
-        use super::{Held, RESEND_MS, Triggers};
+        use super::{RESEND_MS, Triggers};
         use std::time::{Duration, Instant};
         let start = Instant::now();
         let mut held = super::Held::new();
