@@ -125,6 +125,16 @@ pub fn set_dualsense_trigger_intensity(spec: &str) {
     playstation::set_live_trigger_intensity(spec);
 }
 
+pub(crate) fn xbox_trigger_effects_enabled() -> bool {
+    lock(&xbox_triggers::EFFECTS).enabled()
+}
+
+/// The SDL thread applies the new setting to both trigger motors on its next tick.
+pub(crate) fn set_xbox_trigger_effects(enabled: bool) {
+    lock(&xbox_triggers::EFFECTS).set_enabled(enabled);
+    tracing::info!(enabled, "Xbox Impulse Triggers: menu setting changed");
+}
+
 /// Releases adaptive triggers, stops pad rumble and USB PadHaptics streaming.
 /// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
 pub fn shutdown() {
@@ -671,7 +681,7 @@ fn kind(index: usize) -> u32 {
 }
 
 impl Device {
-    fn new(index: usize) -> Device {
+    fn new(index: usize, sdl_trigger_rumble: bool) -> Device {
         let mut id = [0; 32];
         id[..4].copy_from_slice(b"larp");
         id[31] = index as u8 + 1;
@@ -680,11 +690,14 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency, plus trigger motors when DualSense
-            // adaptive triggers are not explicitly disabled (allows late-connected
-            // PlayStation pads to receive trigger rumble fallback too).
+            // These flags stay fixed across hotplug. SDL checks the connected
+            // pad's capability before sending any trigger rumble.
             rumble_motors: if index < PADS {
-                if playstation::hooks_enabled() { 0xF } else { 0x3 }
+                if playstation::hooks_enabled() || sdl_trigger_rumble {
+                    0xF
+                } else {
+                    0x3
+                }
             } else {
                 0
             },
@@ -702,6 +715,13 @@ impl Device {
         // SAFETY: set by `Hub::new`; hubs are never freed.
         unsafe { &*self.hub }
     }
+}
+
+#[test]
+fn xbox_sdl_pads_advertise_trigger_motors() {
+    assert_eq!(Device::new(0, true).info.rumble_motors, 0xF);
+    assert_eq!(Device::new(FALLBACK, true).info.rumble_motors, 0);
+    assert_eq!(Device::new(KEYBOARD, true).info.rumble_motors, 0);
 }
 
 #[derive(PartialEq)]
@@ -849,13 +869,13 @@ fn now() -> u64 {
 }
 
 impl Hub {
-    fn new(source: Box<dyn Source>) -> &'static Hub {
+    fn new(source: Box<dyn Source>, sdl_trigger_rumble: bool) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
                 hub: std::ptr::null(),
             },
-            devices: std::array::from_fn(Device::new),
+            devices: std::array::from_fn(|index| Device::new(index, sdl_trigger_rumble)),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
             source: Mutex::new(source),
@@ -880,8 +900,8 @@ impl Hub {
     }
 
     /// A hub over the host's input, polled from now on.
-    fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source);
+    fn start(source: Box<dyn Source>, sdl_trigger_rumble: bool) -> &'static Hub {
+        let hub = Hub::new(source, sdl_trigger_rumble);
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
@@ -1073,18 +1093,21 @@ impl State {
 }
 
 /// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way.
-fn host() -> Box<dyn Source> {
+/// keyboard either way. Only SDL can deliver the Xbox trigger effects.
+fn host() -> (Box<dyn Source>, bool) {
     match sdl::start() {
-        Ok(sdl) => sdl,
+        Ok(sdl) => (sdl, xbox_triggers::hook_ready()),
         Err(why) => {
             tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
-            Box::new(host::Host::default())
+            (Box::new(host::Host::default()), false)
         }
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| {
+    let (source, sdl_trigger_rumble) = host();
+    Hub::start(script::wrap(source), sdl_trigger_rumble)
+});
 
 type This = *const Object;
 type Out = *mut *const c_void;
