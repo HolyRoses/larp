@@ -455,6 +455,7 @@ impl Raw {
 struct Thread<'a> {
     api: Api,
     shared: &'a Shared,
+    effects: Option<&'a Mutex<xbox_triggers::Effects>>,
     pads: [Option<Pad>; PADS],
     /// Per slot, the changes of its state seen, a pad coming counting as
     /// one: it only rises, whichever pad is in the slot.
@@ -504,6 +505,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
     let mut thread = Thread {
         api,
         shared,
+        effects: xbox_triggers::hook_ready().then(|| &*xbox_triggers::EFFECTS),
         pads: [const { None }; PADS],
         changes: [0; PADS],
         refused: Vec::new(),
@@ -540,21 +542,26 @@ impl Thread<'_> {
         pump();
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
-        let only_pad = self.plug();
-        self.read();
-        if xbox_triggers::hook_ready() {
-            self.rumble_triggers(only_pad);
+        let (only_pad, connection_changed) = self.plug();
+        let input_changed = self.read();
+        self.rumble_triggers(only_pad);
+        if connection_changed || input_changed {
+            // Publish the connection after setting the trigger capability the title can query.
+            self.publish_pads();
         }
         self.rumble();
     }
 
-    /// Updates open pads and returns the sole listed SDL gamepad's ID, if any.
-    fn plug(&mut self) -> Option<u32> {
-        let listed = self.api.gamepads()?;
+    /// Updates open pads and returns the sole listed gamepad's ID and any connection change.
+    fn plug(&mut self) -> (Option<u32>, bool) {
+        let Some(listed) = self.api.gamepads() else {
+            return (None, false);
+        };
         let only_pad = match listed.as_slice() {
             [id] => Some(*id),
             _ => None,
         };
+        let mut changed = false;
         for slot in 0..PADS {
             let Some(pad) = &self.pads[slot] else {
                 continue;
@@ -567,7 +574,7 @@ impl Thread<'_> {
             if let Some(pad) = self.pads[slot].take() {
                 pad.close(&self.api);
             }
-            lock(&self.shared.pads)[slot] = None;
+            changed = true;
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
@@ -602,23 +609,19 @@ impl Thread<'_> {
                 trigger_rumble: None,
                 trigger_rumble_refused: false,
             };
-            if xbox_triggers::hook_ready() {
+            if self.effects.is_some() {
                 pad.check_trigger_support(&self.api);
             }
             self.pads[slot] = Some(pad);
             self.changes[slot] = self.changes[slot].wrapping_add(1);
-            lock(&self.shared.pads)[slot] = Some(Snapshot {
-                state: raw.state(),
-                down: raw.down(),
-                changes: self.changes[slot],
-            });
+            changed = true;
         }
-        only_pad
+        (only_pad, changed)
     }
 
-    /// The open pads' states into the snapshot.
-    fn read(&mut self) {
-        let mut changed = [None; PADS];
+    /// Reads the current inputs of the open pads.
+    fn read(&mut self) -> bool {
+        let mut changed = false;
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
@@ -627,21 +630,20 @@ impl Thread<'_> {
             if raw != pad.raw {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
-                changed[slot] = Some(Snapshot {
-                    state: raw.state(),
-                    down: raw.down(),
-                    changes: self.changes[slot],
-                });
+                changed = true;
             }
         }
-        if changed.iter().any(Option::is_some) {
-            let mut snapshot = lock(&self.shared.pads);
-            for (slot, pad) in changed.into_iter().enumerate() {
-                if pad.is_some() {
-                    snapshot[slot] = pad;
-                }
-            }
-        }
+        changed
+    }
+
+    fn publish_pads(&self) {
+        *lock(&self.shared.pads) = std::array::from_fn(|slot| {
+            self.pads[slot].as_ref().map(|pad| Snapshot {
+                state: pad.raw.state(),
+                down: pad.raw.down(),
+                changes: self.changes[slot],
+            })
+        });
     }
 
     /// Sends the speeds the title asked for, and again those held (a request
@@ -682,20 +684,24 @@ impl Thread<'_> {
     }
 
     fn rumble_triggers(&mut self, only_pad: Option<u32>) {
+        let Some(effects) = self.effects else {
+            return;
+        };
         // shortcut: one SDL gamepad, until the title's pad pointer can be matched to an SDL ID.
-        let pad = self
+        let target = self
             .pads
             .iter_mut()
-            .flatten()
-            .find(|pad| Some(pad.id) == only_pad);
-        let target = pad.and_then(|pad| {
-            pad.check_trigger_support(&self.api)
-                .then_some((pad.id, [pad.raw.axes[4], pad.raw.axes[5]]))
-        });
+            .enumerate()
+            .filter_map(|(slot, pad)| pad.as_mut().map(|pad| (slot, pad)))
+            .find(|(_, pad)| Some(pad.id) == only_pad)
+            .and_then(|(slot, pad)| {
+                pad.check_trigger_support(&self.api)
+                    .then_some(((pad.id, slot), [pad.raw.axes[4], pad.raw.axes[5]]))
+            });
         let wanted = {
-            let mut effects = lock(&xbox_triggers::EFFECTS);
-            effects.select(target.map(|(id, _)| id));
-            target.map(|(id, axes)| (id, effects.levels(axes)))
+            let mut effects = lock(effects);
+            effects.select(target.map(|(pad, _)| pad));
+            target.map(|((id, _), axes)| (id, effects.levels(axes)))
         };
         for pad in self.pads.iter_mut().flatten() {
             let speeds = wanted
@@ -707,10 +713,13 @@ impl Thread<'_> {
 
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
-        lock(&xbox_triggers::EFFECTS).select(None);
+        if let Some(effects) = self.effects {
+            lock(effects).select(None);
+        }
         for pad in self.pads.iter_mut().filter_map(Option::take) {
             pad.close(&self.api);
         }
+        self.publish_pads();
         // SAFETY: SDL's call, on the thread that started it.
         unsafe { (self.api.quit)() };
     }
@@ -732,6 +741,190 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::gameinput::{DEVICES, Device, ps5_trigger::Trigger};
+    use std::cell::RefCell;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Output {
+        Triggers(u32, u16, u16, u32),
+        Close(u32),
+        Quit,
+    }
+
+    thread_local! {
+        static CONNECTED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        static OUTPUT: RefCell<Vec<Output>> = const { RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "C" fn gamepads(count: *mut c_int) -> *mut u32 {
+        CONNECTED.with_borrow_mut(|ids| {
+            // SAFETY: the SDL wrapper passes a valid pointer for the count.
+            unsafe { *count = ids.len() as c_int };
+            ids.as_mut_ptr()
+        })
+    }
+
+    unsafe extern "C" fn open(id: u32) -> Gamepad {
+        // The fake SDL functions use the address as an ID and never dereference it.
+        std::ptr::without_provenance_mut(id as usize)
+    }
+
+    unsafe extern "C" fn connected(pad: Gamepad) -> bool {
+        CONNECTED.with_borrow(|ids| ids.contains(&(pad.addr() as u32)))
+    }
+
+    unsafe extern "C" fn close(pad: Gamepad) {
+        OUTPUT.with_borrow_mut(|commands| commands.push(Output::Close(pad.addr() as u32)));
+    }
+
+    unsafe extern "C" fn quit() {
+        OUTPUT.with_borrow_mut(|commands| commands.push(Output::Quit));
+    }
+
+    unsafe extern "C" fn rumble(pad: Gamepad, left: u16, right: u16, duration: u32) -> bool {
+        OUTPUT.with_borrow_mut(|commands| {
+            commands.push(Output::Triggers(pad.addr() as u32, left, right, duration));
+        });
+        true
+    }
+
+    unsafe extern "C" fn version() -> c_int {
+        3_004_022
+    }
+    unsafe extern "C" fn noop() {}
+    unsafe extern "C" fn hint(_: *const c_char, _: *const c_char) -> bool {
+        true
+    }
+    unsafe extern "C" fn init(_: u32) -> bool {
+        true
+    }
+    unsafe extern "C" fn error() -> *const c_char {
+        std::ptr::null()
+    }
+    unsafe extern "C" fn free(_: *mut c_void) {}
+    unsafe extern "C" fn events(_: bool) {}
+    unsafe extern "C" fn name(_: Gamepad) -> *const c_char {
+        std::ptr::null()
+    }
+    unsafe extern "C" fn button(_: Gamepad, _: c_int) -> bool {
+        false
+    }
+    unsafe extern "C" fn axis(_: Gamepad, _: c_int) -> i16 {
+        i16::MAX
+    }
+    unsafe extern "C" fn body_rumble(_: Gamepad, _: u16, _: u16, _: u32) -> bool {
+        true
+    }
+    unsafe extern "C" fn properties(pad: Gamepad) -> u32 {
+        pad.addr() as u32
+    }
+    unsafe extern "C" fn property(id: u32, _: *const c_char, _: bool) -> bool {
+        id != 1
+    }
+
+    #[test]
+    fn trigger_capability_and_motor_output_follow_hotplug_and_shutdown() {
+        let api = Api {
+            get_version: version,
+            set_main_ready: noop,
+            set_hint: hint,
+            init,
+            quit,
+            get_error: error,
+            free,
+            set_joystick_events_enabled: events,
+            set_gamepad_events_enabled: events,
+            update_gamepads: noop,
+            get_gamepads: gamepads,
+            open_gamepad: open,
+            close_gamepad: close,
+            gamepad_connected: connected,
+            get_gamepad_name: name,
+            get_gamepad_button: button,
+            get_gamepad_axis: axis,
+            rumble_gamepad: body_rumble,
+            get_gamepad_properties: properties,
+            get_boolean_property: property,
+            rumble_gamepad_triggers: rumble,
+        };
+        let shared = Shared {
+            pads: Mutex::new([None; PADS]),
+            rumble: Mutex::new([None; PADS]),
+        };
+        let effects = Mutex::new(xbox_triggers::Effects::default());
+        lock(&effects).set_enabled(true);
+        let mut thread = Thread {
+            api,
+            shared: &shared,
+            effects: Some(&effects),
+            pads: [const { None }; PADS],
+            changes: [0; PADS],
+            refused: Vec::new(),
+            rumble_refused: false,
+        };
+        let devices: [Device; DEVICES] = std::array::from_fn(|slot| Device::new(slot, false));
+        let motors = || {
+            let slot = lock(&effects).slot();
+            devices
+                .each_ref()
+                .map(|device| device.info_for_trigger_slot(slot).rumble_motors)
+        };
+        let tick = |thread: &mut Thread<'_>, ids: &[u32]| {
+            CONNECTED.with_borrow_mut(|connected| {
+                connected.clear();
+                connected.extend_from_slice(ids);
+            });
+            thread.tick();
+            OUTPUT.with_borrow_mut(std::mem::take)
+        };
+        let activate = |id| {
+            let mut effects = lock(&effects);
+            let effect = Trigger::Vibration {
+                position: 0,
+                amplitude: 8,
+                frequency: 30,
+            };
+            effects.capture(id, 0, effect, false);
+            effects.capture(id, 1, effect, false);
+        };
+        let body_only = [3, 3, 3, 3, 0, 0];
+
+        assert!(tick(&mut thread, &[]).is_empty());
+        assert_eq!(motors(), body_only);
+        assert!(tick(&mut thread, &[1]).is_empty());
+        assert_eq!(motors(), body_only);
+        assert!(tick(&mut thread, &[1, 10]).is_empty());
+        assert_eq!(motors(), body_only);
+
+        assert_eq!(tick(&mut thread, &[10]), [Output::Close(1)]);
+        assert!(lock(&shared.pads)[1].is_some());
+        assert_eq!(motors(), [3, 0xF, 3, 3, 0, 0]);
+        let active = |id| Output::Triggers(id, u16::MAX, u16::MAX, TRIGGER_RUMBLE_HOLD_MS);
+        let stopped = |id| Output::Triggers(id, 0, 0, 0);
+        activate(10);
+        assert_eq!(tick(&mut thread, &[10]), [active(10)]);
+
+        assert_eq!(tick(&mut thread, &[10, 11]), [stopped(10)]);
+        assert_eq!(motors(), body_only);
+        assert_eq!(tick(&mut thread, &[10]), [Output::Close(11)]);
+        assert_eq!(motors(), [3, 0xF, 3, 3, 0, 0]);
+        activate(10);
+        assert_eq!(tick(&mut thread, &[10]), [active(10)]);
+        assert_eq!(tick(&mut thread, &[]), [stopped(10), Output::Close(10)]);
+        assert_eq!(motors(), body_only);
+
+        assert!(tick(&mut thread, &[12]).is_empty());
+        assert_eq!(motors(), [0xF, 3, 3, 3, 0, 0]);
+        activate(12);
+        assert_eq!(tick(&mut thread, &[12]), [active(12)]);
+        thread.stop();
+        assert_eq!(
+            OUTPUT.with_borrow_mut(std::mem::take),
+            [stopped(12), Output::Close(12), Output::Quit]
+        );
+        assert_eq!(motors(), body_only);
+        assert!(lock(&shared.pads).iter().all(Option::is_none));
+    }
 
     #[test]
     fn touchpad_click_and_back_both_map_to_view() {
@@ -759,5 +952,6 @@ mod tests {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
         assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+
     }
 }
