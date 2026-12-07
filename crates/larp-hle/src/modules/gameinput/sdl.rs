@@ -99,6 +99,18 @@ const HINTS: [(&CStr, &CStr); 3] = [
     (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
 ];
 
+// The tested Xbox wireless-adapter path needs Windows.Gaming.Input:
+// XInput supplies body rumble but rejects SDL's trigger motor requests.
+// These are the same backend settings validated in the gameplay build.
+const WGI_HINTS: [(&CStr, &CStr); 6] = [
+    (c"SDL_JOYSTICK_HIDAPI", c"0"),
+    (c"SDL_JOYSTICK_RAWINPUT", c"0"),
+    (c"SDL_XINPUT_ENABLED", c"0"),
+    (c"SDL_JOYSTICK_DIRECTINPUT", c"0"),
+    (c"SDL_JOYSTICK_GAMEINPUT", c"0"),
+    (c"SDL_JOYSTICK_WGI", c"1"),
+];
+
 type Gamepad = *mut c_void;
 type Export = unsafe extern "system" fn() -> isize;
 
@@ -127,6 +139,7 @@ api! {
     get_version: c"SDL_GetVersion" => unsafe extern "C" fn() -> c_int,
     set_main_ready: c"SDL_SetMainReady" => unsafe extern "C" fn(),
     set_hint: c"SDL_SetHint" => unsafe extern "C" fn(*const c_char, *const c_char) -> bool,
+    set_hint_priority: c"SDL_SetHintWithPriority" => unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> bool,
     init: c"SDL_Init" => unsafe extern "C" fn(u32) -> bool,
     quit: c"SDL_Quit" => unsafe extern "C" fn(),
     get_error: c"SDL_GetError" => unsafe extern "C" fn() -> *const c_char,
@@ -294,6 +307,20 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
 /// SDL loaded, its hints set and its gamepads started.
 fn sdl() -> Result<(Api, String), String> {
     let (api, path) = Api::load()?;
+    initialize(&api)?;
+    // SAFETY: SDL initialized on this thread.
+    let version = unsafe { (api.get_version)() };
+    let what = format!(
+        "SDL {}.{}.{} ({}); Windows.Gaming.Input requested",
+        version / 1_000_000,
+        version / 1000 % 1000,
+        version % 1000,
+        path.display()
+    );
+    Ok((api, what))
+}
+
+fn initialize(api: &Api) -> Result<(), String> {
     // SAFETY: SDL's functions, called on the one thread that calls SDL, with
     // terminated strings.
     unsafe {
@@ -301,6 +328,13 @@ fn sdl() -> Result<(Api, String), String> {
         (api.set_main_ready)();
         for (name, value) in HINTS {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
+        }
+        for (name, value) in WGI_HINTS {
+            // SDL_HINT_OVERRIDE = 2: do not silently let an inherited hint
+            // select the XInput backend that cannot drive these motors.
+            if !(api.set_hint_priority)(name.as_ptr(), value.as_ptr(), 2) {
+                return Err(format!("cannot set {}: {}", name.to_string_lossy(), api.error()));
+            }
         }
         if !(api.init)(SDL_INIT_GAMEPAD) {
             let why = api.error();
@@ -311,16 +345,7 @@ fn sdl() -> Result<(Api, String), String> {
         (api.set_joystick_events_enabled)(false);
         (api.set_gamepad_events_enabled)(false);
     }
-    // SAFETY: as above.
-    let version = unsafe { (api.get_version)() };
-    let what = format!(
-        "SDL {}.{}.{} ({})",
-        version / 1_000_000,
-        version / 1000 % 1000,
-        version % 1000,
-        path.display()
-    );
-    Ok((api, what))
+    Ok(())
 }
 
 /// A pad SDL opened, in a slot.
@@ -818,6 +843,9 @@ mod tests {
     unsafe extern "C" fn hint(_: *const c_char, _: *const c_char) -> bool {
         true
     }
+    unsafe extern "C" fn hint_priority(_: *const c_char, _: *const c_char, _: c_int) -> bool {
+        true
+    }
     unsafe extern "C" fn init(_: u32) -> bool {
         true
     }
@@ -850,6 +878,7 @@ mod tests {
             get_version: version,
             set_main_ready: noop,
             set_hint: hint,
+            set_hint_priority: hint_priority,
             init,
             quit,
             get_error: error,
@@ -869,6 +898,61 @@ mod tests {
             get_boolean_property: property,
             rumble_gamepad_triggers: rumble,
         }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Startup {
+        Override(String, String, c_int),
+        Init(u32),
+    }
+
+    thread_local! {
+        static STARTUP: RefCell<Vec<Startup>> = const { RefCell::new(Vec::new()) };
+        static REFUSE_HINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    unsafe extern "C" fn record_override(name: *const c_char, value: *const c_char, priority: c_int) -> bool {
+        // SAFETY: initialize passes terminated, static hint names and values.
+        let (name, value) = unsafe { (text(name), text(value)) };
+        STARTUP.with_borrow_mut(|events| events.push(Startup::Override(name, value, priority)));
+        !REFUSE_HINT.get()
+    }
+
+    unsafe extern "C" fn record_init(flags: u32) -> bool {
+        STARTUP.with_borrow_mut(|events| events.push(Startup::Init(flags)));
+        true
+    }
+
+    #[test]
+    fn gameplay_selects_tested_wgi_backend_before_initializing_without_video() {
+        STARTUP.with_borrow_mut(Vec::clear);
+        REFUSE_HINT.set(false);
+        let mut api = fake_api();
+        api.set_hint_priority = record_override;
+        api.init = record_init;
+        initialize(&api).unwrap();
+        STARTUP.with_borrow(|events| assert_eq!(events, &[
+            Startup::Override("SDL_JOYSTICK_HIDAPI".into(), "0".into(), 2),
+            Startup::Override("SDL_JOYSTICK_RAWINPUT".into(), "0".into(), 2),
+            Startup::Override("SDL_XINPUT_ENABLED".into(), "0".into(), 2),
+            Startup::Override("SDL_JOYSTICK_DIRECTINPUT".into(), "0".into(), 2),
+            Startup::Override("SDL_JOYSTICK_GAMEINPUT".into(), "0".into(), 2),
+            Startup::Override("SDL_JOYSTICK_WGI".into(), "1".into(), 2),
+            Startup::Init(SDL_INIT_GAMEPAD),
+        ]));
+    }
+
+    #[test]
+    fn refused_wgi_hint_does_not_silently_initialize_a_different_backend() {
+        STARTUP.with_borrow_mut(Vec::clear);
+        REFUSE_HINT.set(true);
+        let mut api = fake_api();
+        api.set_hint_priority = record_override;
+        api.init = record_init;
+        let result = initialize(&api);
+        REFUSE_HINT.set(false);
+        assert!(result.unwrap_err().contains("cannot set SDL_JOYSTICK_HIDAPI"));
+        STARTUP.with_borrow(|events| assert!(events.iter().all(|event| !matches!(event, Startup::Init(_)))));
     }
 
     #[test]
