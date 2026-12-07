@@ -118,7 +118,11 @@ Notes:
 
 ### Xbox Impulse Triggers
 
-In the new F10 menu, open **Controls → Pad → Xbox Impulse Triggers**. The switch applies immediately and saves to `menu_style.ini` beside `settings.ini` (`xbox_trigger_effects = 1` enables it). It defaults to Off and requires one connected SDL gamepad with trigger rumble support. If your launcher sets `LARP_XBOX_TRIGGER_EFFECTS`, remove the override to use the menu switch.
+This branch requests Windows.Gaming.Input (WGI) before SDL initializes. An Xbox Series controller connected through the Xbox Wireless Adapter with SDL 3.4.20 was enumerated through XInput by default: body rumble worked, but both nonzero trigger requests failed with `That operation is not supported`. With WGI, SDL advertised trigger rumble, both direct trigger tests worked, and the user subsequently confirmed trigger vibration during gameplay.
+
+The WGI configuration here matches that tested build: SDL HIDAPI, RawInput, XInput, DirectInput and GameInput backends are disabled and WGI is enabled. This changes backend selection for **all SDL gamepads**, including while the impulse-trigger switch is Off. Other controller types and connection methods have not been validated with this configuration; it should not be treated as a general replacement for their existing backends. No Windows driver profile or permanent OS setting is changed. The capability check and the live menu switch remain in place.
+
+In the new F10 menu, open **Controls → Controller → Xbox Impulse Triggers**. The switch applies immediately and saves to `menu_style.ini` beside `settings.ini` (`xbox_trigger_effects = 1` enables it). It defaults to Off and requires one connected SDL gamepad with trigger rumble support. If your launcher sets `LARP_XBOX_TRIGGER_EFFECTS`, remove the override to use the menu switch.
 
 GameInput reports trigger motors for that controller's slot on a fresh `GetDeviceInfo` query. Connecting a second SDL gamepad disables Xbox trigger routing and clears the current effects. Returning to one supported controller restores the capability for subsequent queries. A snapshot cached by the title keeps its original motor flags. A change in the selected slot can leave a pad connected throughout, so a fresh query from the title must be verified in-game.
 
