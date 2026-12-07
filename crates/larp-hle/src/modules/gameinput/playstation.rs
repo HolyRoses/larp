@@ -426,6 +426,83 @@ fn per_trigger(built: Triggers, levels: Triggers) -> Triggers {
     }
 }
 
+/// How long a pad that did not take an output report is left alone before
+/// the report is tried again: a write waits up to 100 ms, and a pad that
+/// takes none must not hold its reader's input up at every report.
+#[cfg(any(windows, test))]
+const RESEND_MS: u64 = 250;
+
+/// What a pad was last sent, as far as it is known to hold it: the motor
+/// speeds, the trigger effects and the lightbar colour. A report that did
+/// not go out (a Bluetooth write that timed out) changes none of it, so
+/// what the title wants is still owed and sent again [`RESEND_MS`] later:
+/// else motors the title stopped ran on, and a trigger it released stayed
+/// stiff, until the title next changed them.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    motors: (u16, u16),
+    triggers: Triggers,
+    lightbar: Option<[u8; 3]>,
+    /// Set by a report that did not go out: no other before this.
+    retry: Option<std::time::Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl Held {
+    /// A new connection: its motors are still. A pad keeps the last trigger
+    /// effect it was sent (a run that ended, or crashed, with one set
+    /// leaves it stiff); as if one were set, so the first report releases
+    /// both triggers.
+    fn new() -> Self {
+        Self {
+            motors: (0, 0),
+            triggers: Triggers {
+                left: [0xFF; 11],
+                right: [0xFF; 11],
+            },
+            lightbar: None,
+            retry: None,
+        }
+    }
+
+    /// Whether the pad is owed a report now: what is wanted is not what it
+    /// holds, and no report failed less than [`RESEND_MS`] ago.
+    fn owes(
+        &self,
+        motors: (u16, u16),
+        triggers: Triggers,
+        lightbar: Option<[u8; 3]>,
+        now: std::time::Instant,
+    ) -> bool {
+        let differs = motors != self.motors
+            || triggers != self.triggers
+            || (lightbar.is_some() && lightbar != self.lightbar);
+        differs && self.retry.is_none_or(|at| now >= at)
+    }
+
+    /// A report with these was written: `ok` if it went out.
+    fn wrote(
+        &mut self,
+        ok: bool,
+        motors: (u16, u16),
+        triggers: Triggers,
+        lightbar: Option<[u8; 3]>,
+        now: std::time::Instant,
+    ) {
+        if ok {
+            *self = Self {
+                motors,
+                triggers,
+                lightbar,
+                retry: None,
+            };
+        } else {
+            self.retry = Some(now + std::time::Duration::from_millis(RESEND_MS));
+        }
+    }
+}
+
 /// Resolves the hardware report triggers from the previous sent state and the
 /// newly desired state: if a previously active trigger (`mode != 0 && mode != 0x05`)
 /// drops to zero, emit `effect_off()` (`0x05`) so the hardware releases it.
@@ -1774,17 +1851,10 @@ mod host {
                 CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
             )
         };
-        // The speeds and effects the pad was sent last (a new connection's
-        // motors are still) and the ones the title wants.
-        let (mut sent, mut wanted) = ((0, 0), (0, 0));
-        // A pad keeps the last trigger effect it was sent (a run that ended,
-        // or crashed, with one set leaves it stiff); as if one were set, so
-        // the first report releases both triggers.
-        let mut sent_triggers = Triggers {
-            left: [0xFF; 11],
-            right: [0xFF; 11],
-        };
-        let mut sent_lightbar: Option<[u8; 3]> = None;
+        // What the pad holds of what it was sent, and the speeds the title
+        // wants.
+        let mut held = super::Held::new();
+        let mut wanted = (0, 0);
         let mut write_failed = false;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
@@ -1798,15 +1868,12 @@ mod host {
             }
             let wanted_triggers = triggers();
             let lightbar = lightbar();
-            let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            let now = Instant::now();
+            if held.owes(wanted, wanted_triggers, lightbar, now)
                 && reports.output > 0
                 && !wrote.is_null()
             {
-                let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                sent = wanted;
-                sent_triggers = wanted_triggers;
-                sent_lightbar = lightbar;
+                let outgoing_triggers = resolve_trigger_transition(held.triggers, wanted_triggers);
                 let report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
@@ -1816,8 +1883,10 @@ mod host {
                     outgoing_triggers,
                     lightbar,
                 );
-                if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
-                {
+                let ok = write(handle, wrote, &report);
+                // One that did not go out is still owed, and sent again.
+                held.wrote(ok, wanted, wanted_triggers, lightbar, now);
+                if !ok && !write_failed && !RELEASING.load(Ordering::Acquire) {
                     write_failed = true;
                     tracing::info!(
                         pad = kind.name(),
@@ -1948,7 +2017,7 @@ mod host {
             }
             if reports.output > 0 && !wrote.is_null() {
                 let report =
-                    release_report(kind, bluetooth, reports.output, sent_lightbar.is_some());
+                    release_report(kind, bluetooth, reports.output, held.lightbar.is_some());
                 let _ = write(handle, wrote, &report);
             }
         }
@@ -2112,6 +2181,52 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    /// A report the pad did not take (a Bluetooth write that timed out) is
+    /// still owed: the motors the title stopped are stopped by a later
+    /// report, not left running until the title next changes them.
+    #[test]
+    fn a_report_that_did_not_go_out_is_sent_again() {
+        use super::{Held, RESEND_MS, Triggers};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let released = Triggers::default();
+        let mut held = super::Held::new();
+        // The title starts the motors and the report goes out.
+        assert!(held.owes((0x8000, 0x8000), released, None, start));
+        held.wrote(true, (0x8000, 0x8000), released, None, start);
+        assert!(!held.owes((0x8000, 0x8000), released, None, start), "held: nothing owed");
+        // The title stops them; that report does not go out.
+        assert!(held.owes((0, 0), released, None, start));
+        held.wrote(false, (0, 0), released, None, start);
+        assert_eq!(held.motors, (0x8000, 0x8000), "the pad still runs its motors");
+        // Not at every input report (a write waits up to 100 ms)...
+        assert!(!held.owes((0, 0), released, None, start + Duration::from_millis(RESEND_MS - 1)));
+        // ...but again once the pause is over, until one goes out.
+        let later = start + Duration::from_millis(RESEND_MS);
+        assert!(held.owes((0, 0), released, None, later), "the stop is still owed");
+        held.wrote(true, (0, 0), released, None, later);
+        assert!(!held.owes((0, 0), released, None, later));
+        assert_eq!(held.motors, (0, 0));
+    }
+
+    /// A new connection is owed the release of both triggers, and keeps
+    /// being owed it while that report does not go out.
+    #[test]
+    fn a_new_pad_is_owed_the_release_of_its_triggers_until_it_takes_it() {
+        use super::{Held, RESEND_MS, Triggers};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut held = super::Held::new();
+        assert!(held.owes((0, 0), Triggers::default(), None, start));
+        held.wrote(false, (0, 0), Triggers::default(), None, start);
+        let later = start + Duration::from_millis(RESEND_MS);
+        assert!(held.owes((0, 0), Triggers::default(), None, later));
+        held.wrote(true, (0, 0), Triggers::default(), None, later);
+        assert!(!held.owes((0, 0), Triggers::default(), None, later));
+        // A lightbar colour is owed only once there is one to show.
+        assert!(held.owes((0, 0), Triggers::default(), Some([1, 2, 3]), later));
+    }
+
     /// An effect the title keeps on one trigger leaves the other trigger
     /// to `SetRumble`'s level; a trigger with an effect of its own keeps it.
     #[test]
