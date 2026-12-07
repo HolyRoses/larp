@@ -113,6 +113,10 @@ Notes:
 - **Input starts once pipeline compilation reaches 100 %**, the same as for any pad.
 - **A DualSense read by SDL gets no adaptive triggers or light bar effects** (see section 2). Leave `SDL3.dll` out if you only play with a PlayStation pad.
 
+### Xbox Impulse Triggers
+
+Set `LARP_XBOX_TRIGGER_EFFECTS=1` before launch and connect one SDL gamepad with trigger rumble support. The LT and RT motors use the amplitude of the title's `Vibration` or `MultiVibration` effect at the current trigger position. An `Off` or resistance effect clears the previous vibration for that trigger. Check `play.log` for `Xbox Impulse Triggers` messages about the mode, controller support, and the first vibration effect for each trigger.
+
 ### Nintendo Layout: Buttons by Printed Letter Instead of Position
 
 SDL reports face buttons **by position**: the bottom button is Xbox **A**, which on a Nintendo pad is printed **B**. So when the game shows "A", you press the button labelled B (and X/Y are swapped the same way). The shoulders, triggers, `+`/`−` and stick clicks already line up (L/R = LB/RB, ZL/ZR = LT/RT, `+` = Menu, `−` = View).
