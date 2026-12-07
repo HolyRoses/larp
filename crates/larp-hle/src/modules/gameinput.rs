@@ -34,6 +34,7 @@ mod sdl;
 mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
+mod xbox_triggers;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -132,12 +133,12 @@ pub fn set_dualsense_trigger_intensity(spec: &str) {
     playstation::set_live_trigger_intensity(spec);
 }
 
-/// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
-/// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
+/// Releases adaptive triggers, stops pad rumble and USB PadHaptics streaming.
 /// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
 pub fn shutdown() {
     #[cfg(windows)]
     {
+        sdl::shutdown();
         haptics::stop();
         playstation::stop_rumble();
         host::stop_xinput_rumble();
@@ -1503,9 +1504,8 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+// The title sends DualSense fallback levels in slot 0x50. Xbox Impulse
+// Triggers use the effects captured by the title's pad apply hook.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };

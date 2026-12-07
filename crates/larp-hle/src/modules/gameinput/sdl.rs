@@ -26,7 +26,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock, xbox_triggers,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -51,6 +51,9 @@ const START_WAIT: Duration = Duration::from_secs(10);
 /// the title changes it, and ends by itself should this thread stop.
 const RUMBLE_HOLD_MS: u32 = 2000;
 const RUMBLE_RESEND: Duration = Duration::from_secs(1);
+// Keep SDL's rumble timeout short in case an explicit stop fails.
+const TRIGGER_RUMBLE_HOLD_MS: u32 = 250;
+const TRIGGER_RUMBLE_RESEND: Duration = Duration::from_millis(125);
 /// A trigger at least this far down (of 32767) counts as down in the edge
 /// lines: half way, as XInput's 128 of 255.
 const TRIGGER_DOWN: i16 = 16384;
@@ -138,6 +141,9 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    get_gamepad_properties: c"SDL_GetGamepadProperties" => unsafe extern "C" fn(Gamepad) -> u32,
+    get_boolean_property: c"SDL_GetBooleanProperty" => unsafe extern "C" fn(u32, *const c_char, bool) -> bool,
+    rumble_gamepad_triggers: c"SDL_RumbleGamepadTriggers" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
 }
 
 impl Api {
@@ -324,6 +330,63 @@ struct Pad {
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+    trigger_support: Option<bool>,
+    trigger_rumble: Option<([u16; 2], Instant)>,
+    trigger_rumble_refused: bool,
+}
+
+impl Pad {
+    fn check_trigger_support(&mut self, api: &Api) -> bool {
+        // SAFETY: an open gamepad and SDL's gamepad trigger-rumble property name.
+        let supported = unsafe {
+            let properties = (api.get_gamepad_properties)(self.gamepad);
+            (api.get_boolean_property)(
+                properties,
+                c"SDL.joystick.cap.trigger_rumble".as_ptr(),
+                false,
+            )
+        };
+        if self.trigger_support.replace(supported) != Some(supported) {
+            tracing::info!(pad = %self.name, supported, "Xbox Impulse Triggers: SDL trigger rumble support");
+        }
+        supported
+    }
+
+    fn rumble_triggers(&mut self, api: &Api, speeds @ [left, right]: [u16; 2]) {
+        let stop = speeds == [0; 2];
+        let send = match self.trigger_rumble {
+            Some((last, sent)) => speeds != last || sent.elapsed() >= TRIGGER_RUMBLE_RESEND,
+            None => !stop,
+        };
+        if !send {
+            return;
+        }
+        // SAFETY: an open gamepad, called from the SDL thread.
+        let sent = unsafe {
+            (api.rumble_gamepad_triggers)(
+                self.gamepad,
+                left,
+                right,
+                if stop { 0 } else { TRIGGER_RUMBLE_HOLD_MS },
+            )
+        };
+        if !sent && !stop && !self.trigger_rumble_refused {
+            self.trigger_rumble_refused = true;
+            tracing::warn!(pad = %self.name, "Xbox Impulse Triggers: SDL refused trigger rumble: {}", api.error());
+        }
+        self.trigger_rumble = (!stop).then(|| (speeds, Instant::now()));
+    }
+
+    fn close(mut self, api: &Api) {
+        self.rumble_triggers(api, [0; 2]);
+        // SAFETY: an open gamepad, closed once.
+        unsafe {
+            if self.rumble.is_some() {
+                (api.rumble_gamepad)(self.gamepad, 0, 0, 0);
+            }
+            (api.close_gamepad)(self.gamepad);
+        }
+    }
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -398,8 +461,34 @@ struct Thread<'a> {
     rumble_refused: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunState {
+    Idle,
+    Running,
+    Stopping,
+    Stopped,
+}
+
+static RUN_STATE: Mutex<RunState> = Mutex::new(RunState::Idle);
+static STOPPED: Condvar = Condvar::new();
+
+/// Lets SDL stop its motors on its own thread before the process exits.
+pub(super) fn shutdown() {
+    let mut state = lock(&RUN_STATE);
+    match *state {
+        RunState::Idle => *state = RunState::Stopped,
+        RunState::Running => *state = RunState::Stopping,
+        RunState::Stopping | RunState::Stopped => {}
+    }
+    let (_state, _) = STOPPED
+        .wait_timeout_while(state, Duration::from_millis(250), |state| {
+            *state == RunState::Stopping
+        })
+        .unwrap_or_else(PoisonError::into_inner);
+}
+
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
-/// ticks for as long as the process runs.
+/// ticks until shutdown.
 fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
     let (api, what) = match sdl() {
         Ok(started) => started,
@@ -416,16 +505,30 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         refused: Vec::new(),
         rumble_refused: false,
     };
-    // The first poll sees the pads there are.
-    thread.tick();
-    if ready.send(Ok(what)).is_err() {
-        thread.stop();
-        return;
-    }
-    loop {
-        std::thread::sleep(TICK);
+    let started = {
+        let mut state = lock(&RUN_STATE);
+        if *state == RunState::Idle {
+            *state = RunState::Running;
+            true
+        } else {
+            false
+        }
+    };
+    if started {
+        // The first poll sees the pads there are.
         thread.tick();
+        if ready.send(Ok(what)).is_ok() {
+            while *lock(&RUN_STATE) == RunState::Running {
+                std::thread::sleep(TICK);
+                thread.tick();
+            }
+        }
+    } else {
+        let _ = ready.send(Err("SDL stopped during startup".into()));
     }
+    thread.stop();
+    *lock(&RUN_STATE) = RunState::Stopped;
+    STOPPED.notify_all();
 }
 
 impl Thread<'_> {
@@ -433,15 +536,20 @@ impl Thread<'_> {
         pump();
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
-        self.plug();
+        let only_pad = self.plug();
         self.read();
+        if xbox_triggers::enabled() {
+            self.rumble_triggers(only_pad);
+        }
         self.rumble();
     }
 
-    /// Closes the pads that went, opens those that came.
-    fn plug(&mut self) {
-        let Some(listed) = self.api.gamepads() else {
-            return;
+    /// Updates open pads and returns the sole listed SDL gamepad's ID, if any.
+    fn plug(&mut self) -> Option<u32> {
+        let listed = self.api.gamepads()?;
+        let only_pad = match listed.as_slice() {
+            [id] => Some(*id),
+            _ => None,
         };
         for slot in 0..PADS {
             let Some(pad) = &self.pads[slot] else {
@@ -452,9 +560,9 @@ impl Thread<'_> {
                 continue;
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
-            // SAFETY: an open gamepad, closed once.
-            unsafe { (self.api.close_gamepad)(pad.gamepad) };
-            self.pads[slot] = None;
+            if let Some(pad) = self.pads[slot].take() {
+                pad.close(&self.api);
+            }
             lock(&self.shared.pads)[slot] = None;
         }
         self.refused.retain(|id| listed.contains(id));
@@ -463,7 +571,7 @@ impl Thread<'_> {
                 continue;
             }
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
-                return;
+                break;
             };
             // SAFETY: an id SDL listed.
             let gamepad = unsafe { (self.api.open_gamepad)(id) };
@@ -480,13 +588,20 @@ impl Thread<'_> {
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             tracing::info!(slot, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
-            self.pads[slot] = Some(Pad {
+            let mut pad = Pad {
                 id,
                 gamepad,
                 name,
                 raw,
                 rumble: None,
-            });
+                trigger_support: None,
+                trigger_rumble: None,
+                trigger_rumble_refused: false,
+            };
+            if xbox_triggers::enabled() {
+                pad.check_trigger_support(&self.api);
+            }
+            self.pads[slot] = Some(pad);
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
                 state: raw.state(),
@@ -494,6 +609,7 @@ impl Thread<'_> {
                 changes: self.changes[slot],
             });
         }
+        only_pad
     }
 
     /// The open pads' states into the snapshot.
@@ -561,11 +677,35 @@ impl Thread<'_> {
         }
     }
 
+    fn rumble_triggers(&mut self, only_pad: Option<u32>) {
+        // shortcut: one SDL gamepad, until the title's pad pointer can be matched to an SDL ID.
+        let pad = self
+            .pads
+            .iter_mut()
+            .flatten()
+            .find(|pad| Some(pad.id) == only_pad);
+        let target = pad.and_then(|pad| {
+            pad.check_trigger_support(&self.api)
+                .then_some((pad.id, [pad.raw.axes[4], pad.raw.axes[5]]))
+        });
+        let wanted = {
+            let mut effects = lock(&xbox_triggers::EFFECTS);
+            effects.select(target.map(|(id, _)| id));
+            target.map(|(id, axes)| (id, effects.levels(axes)))
+        };
+        for pad in self.pads.iter_mut().flatten() {
+            let speeds = wanted
+                .filter(|&(id, _)| id == pad.id)
+                .map_or([0; 2], |(_, speeds)| speeds);
+            pad.rumble_triggers(&self.api, speeds);
+        }
+    }
+
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
+        lock(&xbox_triggers::EFFECTS).select(None);
         for pad in self.pads.iter_mut().filter_map(Option::take) {
-            // SAFETY: an open gamepad, closed once.
-            unsafe { (self.api.close_gamepad)(pad.gamepad) };
+            pad.close(&self.api);
         }
         // SAFETY: SDL's call, on the thread that started it.
         unsafe { (self.api.quit)() };
