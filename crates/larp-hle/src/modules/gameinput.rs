@@ -723,7 +723,7 @@ impl Device {
     }
 
     fn info_for_trigger_slot(&self, slot: Option<usize>) -> &DeviceInfo {
-        // The title may retain either pointer. Both snapshots are immutable.
+        // A fresh query selects the current immutable snapshot. Previously returned pointers stay valid.
         if self.index < PADS && slot == Some(self.index) {
             &self.trigger_info
         } else {
@@ -1525,12 +1525,20 @@ static INPUT: Table<22> = Table([
 extern "system" fn device_info(this: *const Device) -> *const DeviceInfo {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
-    let slot = if device.index < PADS && device.hub().uses_sdl {
-        lock(&xbox_triggers::EFFECTS).slot()
-    } else {
-        None
-    };
-    device.info_for_trigger_slot(slot)
+    if device.index >= PADS || !device.hub().uses_sdl || !xbox_triggers::hook_ready() {
+        return &device.info;
+    }
+    let mut effects = lock(&xbox_triggers::EFFECTS);
+    let info = device.info_for_trigger_slot(effects.slot());
+    if xbox_triggers::log_enabled() && let Some(topology) = effects.first_info_query(device.index) {
+        tracing::info!(
+            topology,
+            slot = device.index,
+            rumble_motors = format_args!("{:#x}", info.rumble_motors),
+            "Xbox Impulse Triggers: GetDeviceInfo queried"
+        );
+    }
+    info
 }
 extern "system" fn device_status(this: *const Device) -> u32 {
     // SAFETY: one of our devices.

@@ -544,10 +544,10 @@ impl Thread<'_> {
         unsafe { (self.api.update_gamepads)() };
         let (only_pad, connection_changed) = self.plug();
         let input_changed = self.read();
-        self.rumble_triggers(only_pad);
-        if connection_changed || input_changed {
-            // Publish the connection after setting the trigger capability the title can query.
-            self.publish_pads();
+        let selection_changed = self.rumble_triggers(only_pad);
+        let topology_changed = connection_changed || selection_changed;
+        if topology_changed || input_changed {
+            self.publish_pads(topology_changed);
         }
         self.rumble();
     }
@@ -636,7 +636,9 @@ impl Thread<'_> {
         changed
     }
 
-    fn publish_pads(&self) {
+    fn publish_pads(&self, topology_changed: bool) {
+        // A query after publication should see the same topology number as the SDL trace.
+        let mut effects = self.effects.filter(|_| topology_changed).map(lock);
         *lock(&self.shared.pads) = std::array::from_fn(|slot| {
             self.pads[slot].as_ref().map(|pad| Snapshot {
                 state: pad.raw.state(),
@@ -644,6 +646,9 @@ impl Thread<'_> {
                 changes: self.changes[slot],
             })
         });
+        if let Some(effects) = &mut effects {
+            effects.publish_topology(self.pads.each_ref().map(|pad| pad.as_ref().map(|pad| pad.id)));
+        }
     }
 
     /// Sends the speeds the title asked for, and again those held (a request
@@ -683,9 +688,9 @@ impl Thread<'_> {
         }
     }
 
-    fn rumble_triggers(&mut self, only_pad: Option<u32>) {
+    fn rumble_triggers(&mut self, only_pad: Option<u32>) -> bool {
         let Some(effects) = self.effects else {
-            return;
+            return false;
         };
         // shortcut: one SDL gamepad, until the title's pad pointer can be matched to an SDL ID.
         let target = self
@@ -698,10 +703,10 @@ impl Thread<'_> {
                 pad.check_trigger_support(&self.api)
                     .then_some(((pad.id, slot), [pad.raw.axes[4], pad.raw.axes[5]]))
             });
-        let wanted = {
+        let (selection_changed, wanted) = {
             let mut effects = lock(effects);
-            effects.select(target.map(|(pad, _)| pad));
-            target.map(|((id, _), axes)| (id, effects.levels(axes)))
+            let changed = effects.select(target.map(|(pad, _)| pad));
+            (changed, target.map(|((id, _), axes)| (id, effects.levels(axes))))
         };
         for pad in self.pads.iter_mut().flatten() {
             let speeds = wanted
@@ -709,6 +714,7 @@ impl Thread<'_> {
                 .map_or([0; 2], |(_, speeds)| speeds);
             pad.rumble_triggers(&self.api, speeds);
         }
+        selection_changed
     }
 
     /// Closes the pads and stops SDL.
@@ -719,7 +725,7 @@ impl Thread<'_> {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
             pad.close(&self.api);
         }
-        self.publish_pads();
+        self.publish_pads(true);
         // SAFETY: SDL's call, on the thread that started it.
         unsafe { (self.api.quit)() };
     }
@@ -869,6 +875,11 @@ mod tests {
                 .each_ref()
                 .map(|device| device.info_for_trigger_slot(slot).rumble_motors)
         };
+        let query = |slot: usize| {
+            let mut effects = lock(&effects);
+            let info = devices[slot].info_for_trigger_slot(effects.slot());
+            (effects.first_info_query(slot), info.rumble_motors)
+        };
         let tick = |thread: &mut Thread<'_>, ids: &[u32]| {
             CONNECTED.with_borrow_mut(|connected| {
                 connected.clear();
@@ -891,30 +902,41 @@ mod tests {
 
         assert!(tick(&mut thread, &[]).is_empty());
         assert_eq!(motors(), body_only);
+        let cached = devices[1].info_for_trigger_slot(lock(&effects).slot());
+        assert_eq!(query(1), (Some(0), 3));
         assert!(tick(&mut thread, &[1]).is_empty());
         assert_eq!(motors(), body_only);
+        assert_eq!(query(0), (Some(1), 3));
         assert!(tick(&mut thread, &[1, 10]).is_empty());
         assert_eq!(motors(), body_only);
+        assert_eq!(query(1), (Some(2), 3));
 
         assert_eq!(tick(&mut thread, &[10]), [Output::Close(1)]);
         assert!(lock(&shared.pads)[1].is_some());
         assert_eq!(motors(), [3, 0xF, 3, 3, 0, 0]);
+        assert_eq!(query(1), (Some(3), 0xF));
+        assert_eq!(cached.rumble_motors, 3);
         let active = |id| Output::Triggers(id, u16::MAX, u16::MAX, TRIGGER_RUMBLE_HOLD_MS);
         let stopped = |id| Output::Triggers(id, 0, 0, 0);
         activate(10);
         assert_eq!(tick(&mut thread, &[10]), [active(10)]);
+        assert_eq!(query(1), (None, 0xF));
 
         assert_eq!(tick(&mut thread, &[10, 11]), [stopped(10)]);
         assert_eq!(motors(), body_only);
+        assert_eq!(query(1), (Some(4), 3));
         assert_eq!(tick(&mut thread, &[10]), [Output::Close(11)]);
         assert_eq!(motors(), [3, 0xF, 3, 3, 0, 0]);
+        assert_eq!(query(1), (Some(5), 0xF));
         activate(10);
         assert_eq!(tick(&mut thread, &[10]), [active(10)]);
         assert_eq!(tick(&mut thread, &[]), [stopped(10), Output::Close(10)]);
         assert_eq!(motors(), body_only);
+        assert_eq!(query(1), (Some(6), 3));
 
         assert!(tick(&mut thread, &[12]).is_empty());
         assert_eq!(motors(), [0xF, 3, 3, 3, 0, 0]);
+        assert_eq!(query(0), (Some(7), 0xF));
         activate(12);
         assert_eq!(tick(&mut thread, &[12]), [active(12)]);
         thread.stop();
@@ -923,6 +945,7 @@ mod tests {
             [stopped(12), Output::Close(12), Output::Quit]
         );
         assert_eq!(motors(), body_only);
+        assert_eq!(query(0), (Some(8), 3));
         assert!(lock(&shared.pads).iter().all(Option::is_none));
     }
 

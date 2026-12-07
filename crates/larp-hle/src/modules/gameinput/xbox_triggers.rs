@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
-use super::ps5_trigger::Trigger;
+use super::{PADS, ps5_trigger::Trigger};
 
 const ENV: &str = "LARP_XBOX_TRIGGER_EFFECTS";
 
@@ -38,6 +38,8 @@ pub(super) struct Effects {
     enabled: bool,
     /// SDL joystick ID and the corresponding GameInput slot.
     pad: Option<(u32, usize)>,
+    topology: u64,
+    queried_slots: [bool; PADS],
     effects: [Option<Trigger>; 2],
     logged: [bool; 2],
     last_logged_effect: [Option<Trigger>; 2],
@@ -60,12 +62,33 @@ impl Effects {
         self.pad.map(|(_, slot)| slot)
     }
 
-    pub(super) fn select(&mut self, pad: Option<(u32, usize)>) {
-        if self.pad != pad {
-            self.pad = pad;
-            self.effects = [None; 2];
-            self.last_logged_effect = [None; 2];
+    pub(super) fn select(&mut self, pad: Option<(u32, usize)>) -> bool {
+        if self.pad == pad {
+            return false;
         }
+        self.pad = pad;
+        self.effects = [None; 2];
+        self.last_logged_effect = [None; 2];
+        true
+    }
+
+    pub(super) fn publish_topology(&mut self, pads: [Option<u32>; PADS]) {
+        self.topology += 1;
+        self.queried_slots = [false; PADS];
+        if log_enabled() {
+            tracing::info!(
+                topology = self.topology,
+                ?pads,
+                selected_slot = ?self.slot(),
+                "Xbox Impulse Triggers: SDL pad topology published"
+            );
+        }
+    }
+
+    /// One query per slot and publication shows whether the title asked again.
+    pub(super) fn first_info_query(&mut self, slot: usize) -> Option<u64> {
+        let already_queried = std::mem::replace(&mut self.queried_slots[slot], true);
+        (!already_queried).then_some(self.topology)
     }
 
     pub(super) fn capture(&mut self, id: u32, side: usize, effect: Trigger, log: bool) {
