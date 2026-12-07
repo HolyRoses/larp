@@ -524,7 +524,26 @@ impl Held {
             })
     }
 
-    /// A report with these was written: `ok` if it went out.
+    /// Writes a report with these through `write` (true if it went out)
+    /// and notes how it went: whether it went out. The time is read from
+    /// `clock` once `write` is back, not before: a write that does not go
+    /// out can take its whole wait (100 ms), and the pause counts from the
+    /// end of the failed write, so it is not that much shorter.
+    fn send(
+        &mut self,
+        motors: (u16, u16),
+        triggers: Triggers,
+        lightbar: Option<[u8; 3]>,
+        write: impl FnOnce() -> bool,
+        clock: impl FnOnce() -> std::time::Instant,
+    ) -> bool {
+        let ok = write();
+        self.wrote(ok, motors, triggers, lightbar, clock());
+        ok
+    }
+
+    /// A report with these was written: `ok` if it went out; `now` is when
+    /// the write came back.
     fn wrote(
         &mut self,
         ok: bool,
@@ -1918,8 +1937,7 @@ mod host {
             }
             let wanted_triggers = triggers();
             let lightbar = lightbar();
-            let now = Instant::now();
-            if held.owes(wanted, wanted_triggers, lightbar, now)
+            if held.owes(wanted, wanted_triggers, lightbar, Instant::now())
                 && reports.output > 0
                 && !wrote.is_null()
             {
@@ -1933,9 +1951,15 @@ mod host {
                     outgoing_triggers,
                     lightbar,
                 );
-                let ok = write(handle, wrote, &report);
-                // One that did not go out is still owed, and sent again.
-                held.wrote(ok, wanted, wanted_triggers, lightbar, now);
+                // One that did not go out is still owed, and sent again,
+                // a pause after the write came back.
+                let ok = held.send(
+                    wanted,
+                    wanted_triggers,
+                    lightbar,
+                    || write(handle, wrote, &report),
+                    Instant::now,
+                );
                 if ok {
                     // Said again the next time reports stop going out.
                     write_failed = false;
@@ -2285,6 +2309,41 @@ mod tests {
         held.wrote(true, (1, 1), released, None, now);
         held.wrote(false, (0, 0), released, None, now);
         assert!(held.owes((0, 0), released, None, now + ms(RESEND_MS)));
+    }
+
+    /// A write that does not go out takes its wait (100 ms) before it is
+    /// back: the pause counts from then, not from when the write started.
+    #[test]
+    fn the_pause_counts_from_the_end_of_a_failed_write() {
+        use super::{Held, RESEND_MS, Triggers};
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+        let ms = Duration::from_millis;
+        let released = Triggers::default();
+        let started = Instant::now();
+        // The clock the reader reads: the failed write moves it on 100 ms.
+        let clock = Cell::new(started);
+        let mut held = Held::new();
+        assert!(held.owes((1, 1), released, None, clock.get()));
+        let ok = held.send(
+            (1, 1),
+            released,
+            None,
+            || {
+                clock.set(clock.get() + ms(100));
+                false
+            },
+            || clock.get(),
+        );
+        assert!(!ok);
+        let back = started + ms(100);
+        // A whole pause after the write started is too early by its wait.
+        assert!(!held.owes((1, 1), released, None, started + ms(RESEND_MS)));
+        assert!(!held.owes((1, 1), released, None, back + ms(RESEND_MS - 1)));
+        assert!(held.owes((1, 1), released, None, back + ms(RESEND_MS)));
+        // One that goes out is held, whenever the clock is read.
+        assert!(held.send((1, 1), released, None, || true, || back + ms(RESEND_MS)));
+        assert!(!held.owes((1, 1), released, None, back + ms(RESEND_MS)));
     }
 
     /// What the title wants next is not held behind the long pause earned
