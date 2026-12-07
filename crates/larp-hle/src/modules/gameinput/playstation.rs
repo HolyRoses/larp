@@ -581,10 +581,7 @@ pub(super) fn install_hook() {
     }
     CONNECTED_NOW.store(present(), Ordering::Release);
     let dualsense = hooks_enabled();
-    let xbox = super::xbox_triggers::enabled();
-    if xbox {
-        tracing::info!("Xbox Impulse Triggers: enabled (LARP_XBOX_TRIGGER_EFFECTS=1)");
-    }
+    let xbox = super::xbox_triggers::can_install();
     if !dualsense && !xbox {
         tracing::debug!("adaptive triggers: disabled (LARP_DS_TRIGGERS=0 or LARP_DUALSENSE=0)");
         return;
@@ -630,6 +627,11 @@ pub(super) fn install_hook() {
         )
     };
     ORIGINAL.store(original, Ordering::Release);
+    if xbox {
+        super::xbox_triggers::HOOK_READY.store(true, Ordering::Release);
+        let enabled = super::lock(&super::xbox_triggers::EFFECTS).enabled();
+        tracing::info!(enabled, "Xbox Impulse Triggers: title pad apply hook installed");
+    }
     if !dualsense {
         return;
     }
@@ -666,7 +668,8 @@ unsafe extern "system" fn apply_hook(
     // SAFETY: the slot held this function until [`install_hook`] replaced it.
     let original: unsafe extern "system" fn(*mut std::ffi::c_void, *const std::ffi::c_void) -> u8 =
         unsafe { std::mem::transmute(original) };
-    let xbox = if super::xbox_triggers::enabled() {
+    let xbox_ready = super::xbox_triggers::hook_ready();
+    let xbox = if xbox_ready {
         super::lock(&super::xbox_triggers::EFFECTS).pad()
     } else {
         None
@@ -675,11 +678,12 @@ unsafe extern "system" fn apply_hook(
     let result = unsafe { original(pad, list) };
     if !RELEASING.load(Ordering::Acquire) {
         let dualsense = enabled();
-        if (dualsense || xbox.is_some())
+        let log_xbox = xbox_ready && super::xbox_triggers::log_enabled();
+        if (dualsense || xbox.is_some() || log_xbox)
             && let Some(base) = crate::runtime::main_image()
         {
             // SAFETY: the list is the title's, and `capture` checks every pointer.
-            unsafe { capture(base, list, dualsense, xbox) };
+            unsafe { capture(base, list, dualsense, xbox, log_xbox) };
         }
     }
     result
@@ -699,7 +703,13 @@ fn note_target(ty: i32, target: u32) {
 /// Reads the effect objects the title built and keeps the last one of each
 /// trigger. The list is `{ pointer, count }` at `list`.
 #[cfg(windows)]
-unsafe fn capture(base: usize, list: *const std::ffi::c_void, dualsense: bool, xbox: Option<u32>) {
+unsafe fn capture(
+    base: usize,
+    list: *const std::ffi::c_void,
+    dualsense: bool,
+    xbox: Option<u32>,
+    log_xbox: bool,
+) {
     // The title sends an effect when it changes, not every frame: a trigger
     // keeps its effect until the title sends another or releases it.
     if list.is_null() {
@@ -741,7 +751,7 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void, dualsense: bool, x
         // SAFETY: the object has its target at +8 and its values from +0x10.
         let target = unsafe { std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>()) };
         let values = unsafe { std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 16]>()) };
-        if dualsense {
+        if dualsense || log_xbox {
             note_target(ty, target);
         }
         // Targets: 0 and 1 the rumble motors (they reach the pad as rumble
@@ -766,7 +776,8 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void, dualsense: bool, x
             continue;
         };
         if let Some(id) = xbox {
-            super::lock(&super::xbox_triggers::EFFECTS).capture(id, (target - 2) as usize, effect);
+            super::lock(&super::xbox_triggers::EFFECTS)
+                .capture(id, (target - 2) as usize, effect, log_xbox);
         }
         if let Some(found) = &mut found {
             let slot = if target == 2 {

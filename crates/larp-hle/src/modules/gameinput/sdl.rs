@@ -354,6 +354,7 @@ impl Pad {
 
     fn rumble_triggers(&mut self, api: &Api, speeds @ [left, right]: [u16; 2]) {
         let stop = speeds == [0; 2];
+        let previous = self.trigger_rumble.map_or([0; 2], |(speeds, _)| speeds);
         let send = match self.trigger_rumble {
             Some((last, sent)) => speeds != last || sent.elapsed() >= TRIGGER_RUMBLE_RESEND,
             None => !stop,
@@ -373,6 +374,9 @@ impl Pad {
         if !sent && !stop && !self.trigger_rumble_refused {
             self.trigger_rumble_refused = true;
             tracing::warn!(pad = %self.name, "Xbox Impulse Triggers: SDL refused trigger rumble: {}", api.error());
+        }
+        if sent && xbox_triggers::log_enabled() && (previous[0] == 0, previous[1] == 0) != (left == 0, right == 0) {
+            tracing::info!(left, right, "Xbox Impulse Triggers: SDL motor state changed");
         }
         self.trigger_rumble = (!stop).then(|| (speeds, Instant::now()));
     }
@@ -538,7 +542,7 @@ impl Thread<'_> {
         unsafe { (self.api.update_gamepads)() };
         let only_pad = self.plug();
         self.read();
-        if xbox_triggers::enabled() {
+        if xbox_triggers::hook_ready() {
             self.rumble_triggers(only_pad);
         }
         self.rumble();
@@ -598,7 +602,7 @@ impl Thread<'_> {
                 trigger_rumble: None,
                 trigger_rumble_refused: false,
             };
-            if xbox_triggers::enabled() {
+            if xbox_triggers::hook_ready() {
                 pad.check_trigger_support(&self.api);
             }
             self.pads[slot] = Some(pad);

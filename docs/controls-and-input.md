@@ -118,7 +118,11 @@ Notes:
 
 ### Xbox Impulse Triggers
 
-Set `LARP_XBOX_TRIGGER_EFFECTS=1` before launch and connect one SDL gamepad with trigger rumble support. The LT and RT motors use the amplitude of the title's `Vibration` or `MultiVibration` effect at the current trigger position. An `Off` or resistance effect clears the previous vibration for that trigger. Check `play.log` for `Xbox Impulse Triggers` messages about the mode, controller support, and the first vibration effect for each trigger.
+In the new F10 menu, open **Controls → Pad → Xbox Impulse Triggers**. The switch applies immediately and saves to `menu_style.ini` beside `settings.ini` (`xbox_trigger_effects = 1` enables it). It defaults to Off and requires one connected SDL gamepad with trigger rumble support. If your launcher sets `LARP_XBOX_TRIGGER_EFFECTS`, remove the override to use the menu switch.
+
+The LT and RT motors use the amplitude of the title's `Vibration` or `MultiVibration` effect at the current trigger position. `MultiFeedback` uses resistance as motor intensity, blends between zones, and fades in from 5% to 10% of the pull. `Weapon` vibrates between its start and end zones with a short fade at each edge. An `Off` effect clears the affected trigger, including while the menu switch is off. Turning the switch back on resumes effects the title still has active.
+
+Check `play.log` for `Xbox Impulse Triggers` messages about the switch and controller support. With `LARP_PAD_EFFECTS_LOG=1`, `effect changed` shows each trigger's previous and new effect, and `SDL motor state changed` shows accepted SDL calls that start or stop either motor.
 
 ### Nintendo Layout: Buttons by Printed Letter Instead of Position
 
