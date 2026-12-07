@@ -54,6 +54,7 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 // Keep SDL's rumble timeout short in case an explicit stop fails.
 const TRIGGER_RUMBLE_HOLD_MS: u32 = 250;
 const TRIGGER_RUMBLE_RESEND: Duration = Duration::from_millis(125);
+const TRIGGER_RUMBLE_RETRY: Duration = Duration::from_millis(16);
 /// A trigger at least this far down (of 32767) counts as down in the edge
 /// lines: half way, as XInput's 128 of 255.
 const TRIGGER_DOWN: i16 = 16384;
@@ -333,6 +334,8 @@ struct Pad {
     trigger_support: Option<bool>,
     trigger_rumble: Option<([u16; 2], Instant)>,
     trigger_rumble_refused: bool,
+    /// Last failed request; throttle retries without acknowledging a failed stop.
+    trigger_retry: Option<([u16; 2], Instant)>,
 }
 
 impl Pad {
@@ -354,10 +357,13 @@ impl Pad {
 
     fn rumble_triggers(&mut self, api: &Api, speeds @ [left, right]: [u16; 2]) {
         let stop = speeds == [0; 2];
+        if self.trigger_retry.is_some_and(|(failed, at)| failed == speeds && at.elapsed() < TRIGGER_RUMBLE_RETRY) {
+            return;
+        }
         let previous = self.trigger_rumble.map_or([0; 2], |(speeds, _)| speeds);
         let send = match self.trigger_rumble {
             Some((last, sent)) => speeds != last || sent.elapsed() >= TRIGGER_RUMBLE_RESEND,
-            None => !stop,
+            None => !stop || self.trigger_retry.is_some(),
         };
         if !send {
             return;
@@ -371,17 +377,26 @@ impl Pad {
                 if stop { 0 } else { TRIGGER_RUMBLE_HOLD_MS },
             )
         };
-        if !sent && !stop && !self.trigger_rumble_refused {
-            self.trigger_rumble_refused = true;
-            tracing::warn!(pad = %self.name, "Xbox Impulse Triggers: SDL refused trigger rumble: {}", api.error());
+        if !sent {
+            self.trigger_retry = Some((speeds, Instant::now()));
+            if !self.trigger_rumble_refused {
+                self.trigger_rumble_refused = true;
+                tracing::warn!(pad = %self.name, "Xbox Impulse Triggers: SDL refused trigger rumble: {}", api.error());
+            }
+            return;
         }
-        if sent && xbox_triggers::log_enabled() && (previous[0] == 0, previous[1] == 0) != (left == 0, right == 0) {
+        self.trigger_retry = None;
+        if xbox_triggers::log_enabled() && (previous[0] == 0, previous[1] == 0) != (left == 0, right == 0) {
             tracing::info!(left, right, "Xbox Impulse Triggers: SDL motor state changed");
         }
         self.trigger_rumble = (!stop).then(|| (speeds, Instant::now()));
     }
 
     fn close(mut self, api: &Api) {
+        // Force a final attempt even if a previous stop just failed.
+        if let Some((_, at)) = &mut self.trigger_retry {
+            *at = Instant::now() - TRIGGER_RUMBLE_RETRY;
+        }
         self.rumble_triggers(api, [0; 2]);
         // SAFETY: an open gamepad, closed once.
         unsafe {
@@ -608,6 +623,7 @@ impl Thread<'_> {
                 trigger_support: None,
                 trigger_rumble: None,
                 trigger_rumble_refused: false,
+                trigger_retry: None,
             };
             if self.effects.is_some() {
                 pad.check_trigger_support(&self.api);
@@ -760,6 +776,7 @@ mod tests {
     thread_local! {
         static CONNECTED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
         static OUTPUT: RefCell<Vec<Output>> = const { RefCell::new(Vec::new()) };
+        static TRIGGER_RESULTS: RefCell<std::collections::VecDeque<bool>> = const { RefCell::new(std::collections::VecDeque::new()) };
     }
 
     unsafe extern "C" fn gamepads(count: *mut c_int) -> *mut u32 {
@@ -791,7 +808,7 @@ mod tests {
         OUTPUT.with_borrow_mut(|commands| {
             commands.push(Output::Triggers(pad.addr() as u32, left, right, duration));
         });
-        true
+        TRIGGER_RESULTS.with_borrow_mut(|results| results.pop_front().unwrap_or(true))
     }
 
     unsafe extern "C" fn version() -> c_int {
@@ -828,9 +845,8 @@ mod tests {
         id != 1
     }
 
-    #[test]
-    fn trigger_capability_and_motor_output_follow_hotplug_and_shutdown() {
-        let api = Api {
+    fn fake_api() -> Api {
+        Api {
             get_version: version,
             set_main_ready: noop,
             set_hint: hint,
@@ -852,7 +868,12 @@ mod tests {
             get_gamepad_properties: properties,
             get_boolean_property: property,
             rumble_gamepad_triggers: rumble,
-        };
+        }
+    }
+
+    #[test]
+    fn trigger_capability_and_motor_output_follow_hotplug_and_shutdown() {
+        let api = fake_api();
         let shared = Shared {
             pads: Mutex::new([None; PADS]),
             rumble: Mutex::new([None; PADS]),
@@ -947,6 +968,51 @@ mod tests {
         assert_eq!(motors(), body_only);
         assert_eq!(query(0), (Some(8), 3));
         assert!(lock(&shared.pads).iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn failed_trigger_writes_retry_without_losing_stops_or_blocking_new_levels() {
+        let api = fake_api();
+        let make_pad = || Pad {
+            id: 10, gamepad: std::ptr::without_provenance_mut(10), name: "test".into(),
+            raw: Raw::default(), rumble: None, trigger_support: Some(true),
+            trigger_rumble: None, trigger_rumble_refused: false, trigger_retry: None,
+        };
+        let take = || OUTPUT.with_borrow_mut(std::mem::take);
+        take();
+        TRIGGER_RESULTS.with_borrow_mut(|results| { results.clear(); results.extend([true, false, true]); });
+        let mut pad = make_pad();
+        pad.rumble_triggers(&api, [1234, 5678]);
+        pad.rumble_triggers(&api, [0; 2]); // stop fails; last accepted motors remain active
+        assert_eq!(pad.trigger_rumble.map(|v| v.0), Some([1234, 5678]));
+        assert_eq!(take().len(), 2);
+        pad.rumble_triggers(&api, [0; 2]); // same failed request is rate limited
+        assert!(take().is_empty());
+        pad.trigger_retry.as_mut().unwrap().1 = Instant::now() - TRIGGER_RUMBLE_RETRY;
+        pad.rumble_triggers(&api, [0; 2]);
+        assert_eq!(take(), [Output::Triggers(10, 0, 0, 0)]);
+        assert!(pad.trigger_rumble.is_none() && pad.trigger_retry.is_none());
+
+        TRIGGER_RESULTS.with_borrow_mut(|results| results.extend([false, true]));
+        pad.rumble_triggers(&api, [100, 200]); // a failed start is not accepted/cached
+        assert!(pad.trigger_rumble.is_none());
+        pad.rumble_triggers(&api, [300, 400]); // changed levels bypass retry delay
+        assert_eq!(take().len(), 2);
+        assert_eq!(pad.trigger_rumble.map(|v| v.0), Some([300, 400]));
+        assert!(pad.trigger_retry.is_none());
+
+        TRIGGER_RESULTS.with_borrow_mut(|results| results.extend([false, true]));
+        pad.rumble_triggers(&api, [0; 2]);
+        pad.close(&api); // final stop bypasses rate limit, then closes
+        assert_eq!(take(), [Output::Triggers(10, 0, 0, 0), Output::Triggers(10, 0, 0, 0), Output::Close(10)]);
+
+        TRIGGER_RESULTS.with_borrow_mut(|results| results.extend([false, true]));
+        let mut pad = make_pad();
+        pad.rumble_triggers(&api, [100, 200]);
+        pad.rumble_triggers(&api, [0; 2]); // explicit stop after a failed start is still sent
+        assert_eq!(take(), [Output::Triggers(10, 100, 200, TRIGGER_RUMBLE_HOLD_MS), Output::Triggers(10, 0, 0, 0)]);
+        assert!(pad.trigger_rumble.is_none() && pad.trigger_retry.is_none());
+        TRIGGER_RESULTS.with_borrow(|results| assert!(results.is_empty()));
     }
 
     #[test]
