@@ -778,10 +778,10 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
 
 /// What `LARP_PROMPTS=auto` shows under `LARP_CONTROLS=auto` for the last
 /// device used: key caps for the keyboard and mouse, PlayStation symbols for
-/// a native DualSense/DS4, and for another pad (XInput or SDL, which do not
-/// say what it is) PlayStation symbols when a PlayStation pad was there at
-/// start, else the stock Xbox prompts (`None`). `at_start` until anything is
-/// used.
+/// a native DualSense/DS4, and stock Xbox prompts (`None`) for XInput or
+/// SDL's GameInput/WGI path. A pad read through those paths must not inherit
+/// PlayStation symbols merely because a Sony pad was connected at startup.
+/// `at_start` is used only until a device is used.
 fn follow_last_input(
     last: Option<larp_hle::modules::gameinput::LastInput>,
     at_start: Option<larp_game::prompts::Style>,
@@ -792,7 +792,7 @@ fn follow_last_input(
         None => at_start,
         Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
         Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
-        Some(LastInput::Pad) => (at_start == Some(Style::PlayStation)).then_some(Style::PlayStation),
+        Some(LastInput::Pad) => None,
     }
 }
 
@@ -881,10 +881,9 @@ mod prompt_style_tests {
         // Started on key caps with no pad, then picked up an Xbox pad.
         assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::KeyCaps)), None);
         assert_eq!(follow_last_input(Some(LastInput::Pad), None), None);
-        assert_eq!(
-            follow_last_input(Some(LastInput::Pad), Some(Style::PlayStation)),
-            Some(Style::PlayStation)
-        );
+        // Native HID marks Sony input explicitly. An Xbox pad used after
+        // a Sony startup must still switch the prompts back to Xbox.
+        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::PlayStation)), None);
     }
 
     #[test]

@@ -1067,7 +1067,15 @@ mod tests {
 
     #[test]
     fn a_lookup_of_ours_that_finds_no_class_falls_back_to_the_titles_name() {
-        CLASS_LOOKUP.store(stand_in as *const () as usize, Ordering::Release);
+        struct RestoreLookup(usize);
+        impl Drop for RestoreLookup {
+            fn drop(&mut self) {
+                CLASS_LOOKUP.store(self.0, Ordering::Release);
+            }
+        }
+        let _restore = RestoreLookup(
+            CLASS_LOOKUP.swap(stand_in as *const () as usize, Ordering::AcqRel),
+        );
         // The live icons' probe is always looked up as a name of ours.
         let asked = LOOK_PROBE;
         let object = |out: &[u32; 8]| {
