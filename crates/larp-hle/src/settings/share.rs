@@ -358,9 +358,11 @@ fn start_needs_restart(key: &str) -> bool {
 }
 
 fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
-    !matches!(key, "display_mode" | "xbox_trigger_effects" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
-        && !key.starts_with("panel_")
-        && !(key == "ds_haptics" && haptics_live)
+    if key.starts_with("panel_") {
+        return false;
+    }
+    super::extra::STARTS.iter().find(|option| option.key == key)
+        .is_none_or(|option| !super::extra::live_now_with_haptics(option, haptics_live))
 }
 
 /// Whether the Controls values to import wait for the next start: keyboard
