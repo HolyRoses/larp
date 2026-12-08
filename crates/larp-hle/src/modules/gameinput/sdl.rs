@@ -1,7 +1,7 @@
 //! Host pads through SDL3's gamepad API. Native PlayStation HID is selected
 //! before this reader starts when a PlayStation pad is detected. Otherwise
-//! SDL reads XInput's pads, and those XInput
-//! does not see, the DualShock 4 and the DualSense over USB and Bluetooth.
+//! Xbox pads detected through XInput try GameInput, then WGI. Other pads
+//! use SDL defaults, including PlayStation devices the native HID probe cannot open.
 //! `SDL3.dll` is loaded at run time from the folder `LARP_SDL_PATH` names,
 //! else from beside the executable; without it, or when SDL's gamepads do
 //! not start, the pads come from XInput (`super::host`). The keyboard is
@@ -41,6 +41,8 @@ use super::{
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock, xbox_triggers,
 };
 
+mod build_support;
+
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
 /// a snapshot is at most this much older than SDL's state when a poll
 /// reads it.
@@ -66,8 +68,12 @@ const SDL_INIT_GAMEPAD: u32 = 0x2000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Backend {
     Default,
+    GameInputFirst,
+    GameInput,
     Wgi,
 }
+
+const GAMEINPUT_DISCOVERY: Duration = Duration::from_millis(1500);
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
 /// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
@@ -110,28 +116,60 @@ const HINTS: [(&CStr, &CStr); 3] = [
 // The tested Xbox wireless-adapter path needs Windows.Gaming.Input:
 // XInput supplies body rumble but rejects SDL's trigger motor requests.
 // These are the same backend settings validated in the gameplay build.
-const WGI_HINTS: [(&CStr, &CStr); 6] = [
+const WGI_HINTS: [(&CStr, &CStr); 7] = [
     (c"SDL_JOYSTICK_HIDAPI", c"0"),
     (c"SDL_JOYSTICK_RAWINPUT", c"0"),
     (c"SDL_XINPUT_ENABLED", c"0"),
     (c"SDL_JOYSTICK_DIRECTINPUT", c"0"),
     (c"SDL_JOYSTICK_GAMEINPUT", c"0"),
     (c"SDL_JOYSTICK_WGI", c"1"),
+    (c"SDL_JOYSTICK_GAMEINPUT_RAW", c"0"),
+];
+
+const GAMEINPUT_HINTS: [(&CStr, &CStr); 7] = [
+    (c"SDL_JOYSTICK_HIDAPI", c"0"),
+    (c"SDL_JOYSTICK_RAWINPUT", c"0"),
+    (c"SDL_XINPUT_ENABLED", c"0"),
+    (c"SDL_JOYSTICK_DIRECTINPUT", c"0"),
+    (c"SDL_JOYSTICK_GAMEINPUT", c"1"),
+    (c"SDL_JOYSTICK_WGI", c"0"),
+    (c"SDL_JOYSTICK_GAMEINPUT_RAW", c"0"),
 ];
 
 type Gamepad = *mut c_void;
 type Export = unsafe extern "system" fn() -> isize;
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Guid { data: [u8; 16] }
+
+impl Guid {
+    // SDL 3.4.20's driver signature in SDL_CreateJoystickGUID. There is no
+    // public backend-query API; unknown signatures are never accepted as GI.
+    fn backend(self) -> &'static str {
+        match self.data[14] {
+            b'g' => "GameInput",
+            b'w' => "WGI",
+            b'x' => "XInput",
+            b'r' => "RawInput",
+            b'h' => "HIDAPI",
+            _ => "unknown",
+        }
+    }
+}
+
 /// The SDL functions used, with their signatures from SDL 3.4's headers.
 macro_rules! api {
     ($($field:ident: $name:literal => $ty:ty,)*) => {
         struct Api {
+            build_support: build_support::Support,
             $($field: $ty,)*
         }
 
         impl Api {
             fn bind(find: impl Fn(&CStr) -> Result<Export, String>) -> Result<Api, String> {
                 Ok(Api {
+                    build_support: build_support::Support::Unknown,
                     $($field: {
                         let f = find($name)?;
                         // SAFETY: SDL's export of that name, of that signature.
@@ -151,6 +189,7 @@ api! {
     init: c"SDL_Init" => unsafe extern "C" fn(u32) -> bool,
     quit: c"SDL_Quit" => unsafe extern "C" fn(),
     get_error: c"SDL_GetError" => unsafe extern "C" fn() -> *const c_char,
+    clear_error: c"SDL_ClearError" => unsafe extern "C" fn() -> bool,
     free: c"SDL_free" => unsafe extern "C" fn(*mut c_void),
     set_joystick_events_enabled: c"SDL_SetJoystickEventsEnabled" => unsafe extern "C" fn(bool),
     set_gamepad_events_enabled: c"SDL_SetGamepadEventsEnabled" => unsafe extern "C" fn(bool),
@@ -160,6 +199,7 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_guid: c"SDL_GetGamepadGUIDForID" => unsafe extern "C" fn(u32) -> Guid,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -191,11 +231,12 @@ impl Api {
                 std::io::Error::last_os_error()
             ));
         }
-        let api = Api::bind(|name| {
+        let mut api = Api::bind(|name| {
             // SAFETY: a loaded module and a terminated name.
             unsafe { GetProcAddress(module, name.as_ptr().cast()) }
                 .ok_or_else(|| format!("{} has no {}", path.display(), name.to_string_lossy()))
         })?;
+        api.build_support = build_support::inspect(module, &path);
         Ok((api, path))
     }
 
@@ -315,7 +356,7 @@ pub(super) fn start(backend: Backend) -> Result<Box<dyn Source>, String> {
 /// SDL loaded, its hints set and its gamepads started.
 fn sdl(backend: Backend) -> Result<(Api, String), String> {
     let (api, path) = Api::load()?;
-    initialize(&api, backend)?;
+    let selection = select_backend(&api, backend, |api| discover_gameinput(api, GAMEINPUT_DISCOVERY))?;
     // SAFETY: SDL initialized on this thread.
     let version = unsafe { (api.get_version)() };
     let what = format!(
@@ -324,15 +365,28 @@ fn sdl(backend: Backend) -> Result<(Api, String), String> {
         version / 1000 % 1000,
         version % 1000,
         path.display(),
-        match backend {
+        match selection.backend {
             Backend::Default => "automatic backend selection",
+            Backend::GameInput => "GameInput verified",
             Backend::Wgi => "Windows.Gaming.Input requested",
+            Backend::GameInputFirst => unreachable!("selection resolves the policy"),
         }
     );
+    tracing::info!(requested = ?backend, selected = ?selection.backend,
+        fallback = ?selection.fallback, verified = ?selection.verified,
+        "host pads: SDL backend selected");
     Ok((api, what))
 }
 
-fn initialize(api: &Api, backend: Backend) -> Result<(), String> {
+fn initialize(api: &Api, backend: Backend) -> Result<String, String> {
+    let hints: &[(&CStr, &CStr)] = match backend {
+        Backend::Default => &[],
+        Backend::GameInput => &GAMEINPUT_HINTS,
+        Backend::Wgi => &WGI_HINTS,
+        Backend::GameInputFirst => {
+            return Err("resolve the GameInput-first policy before initialization".into());
+        }
+    };
     // SAFETY: SDL's functions, called on the one thread that calls SDL, with
     // terminated strings.
     unsafe {
@@ -341,23 +395,173 @@ fn initialize(api: &Api, backend: Backend) -> Result<(), String> {
         for (name, value) in HINTS {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
         }
-        for (name, value) in WGI_HINTS.into_iter().filter(|_| backend == Backend::Wgi) {
+        for &(name, value) in hints {
             // SDL_HINT_OVERRIDE = 2: do not silently let an inherited hint
             // select the XInput backend that cannot drive these motors.
             if !(api.set_hint_priority)(name.as_ptr(), value.as_ptr(), 2) {
-                return Err(format!("cannot set {}: {}", name.to_string_lossy(), api.error()));
+                return Err(format!(
+                    "cannot set {}: {}",
+                    name.to_string_lossy(),
+                    api.error()
+                ));
             }
         }
-        if !(api.init)(SDL_INIT_GAMEPAD) {
-            let why = api.error();
+
+        (api.clear_error)();
+        let initialized = (api.init)(SDL_INIT_GAMEPAD);
+        let startup_error = api.error();
+
+        if !initialized {
             (api.quit)();
+            let why = startup_error;
             return Err(format!("SDL's gamepads did not start: {why}"));
         }
         // Nothing reads SDL's events here: the state is read from the pads.
         (api.set_joystick_events_enabled)(false);
         (api.set_gamepad_events_enabled)(false);
+        Ok(startup_error)
     }
-    Ok(())
+}
+
+#[derive(Debug)]
+struct Selection {
+    backend: Backend,
+    fallback: Option<String>,
+    verified: Option<String>,
+}
+
+/// No slots or device-info callbacks are published until this finishes.
+/// Each failed initialized attempt is fully shut down before WGI starts.
+fn select_backend(
+    api: &Api,
+    requested: Backend,
+    mut verify: impl FnMut(&Api) -> Result<String, String>,
+) -> Result<Selection, String> {
+    if !matches!(requested, Backend::GameInputFirst | Backend::GameInput) {
+        initialize(api, requested)?;
+        return Ok(Selection {
+            backend: requested,
+            fallback: None,
+            verified: None,
+        });
+    }
+    let why = if let Some(reason) = api.build_support.unsupported_reason() {
+        reason.to_owned()
+    } else {
+        match initialize(api, Backend::GameInput) {
+            Err(why) => why, // initialize already quits after an SDL_Init failure
+            Ok(startup_error) => {
+                match verify(api) {
+                    Ok(pad) => {
+                        return Ok(Selection {
+                            backend: Backend::GameInput,
+                            fallback: None,
+                            verified: Some(pad),
+                        });
+                    }
+                    Err(why) => {
+                        // SAFETY: SDL initialized here; all probe pad handles closed.
+                        unsafe { (api.quit)() };
+                        if startup_error.is_empty() {
+                            why
+                        } else {
+                            format!("{why}; SDL startup message: {startup_error}")
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let why = if api.build_support == build_support::Support::Unknown {
+        format!(
+            "{why}; SDL's GameInput SDK build information is unavailable; use tools/sdl/build-sdl.py for a verified build"
+        )
+    } else {
+        why
+    };
+    if requested == Backend::GameInput {
+        return Err(why);
+    }
+    tracing::warn!(reason = %why, "host pads: GameInput unavailable or unsuitable; falling back to WGI");
+    initialize(api, Backend::Wgi)
+        .map_err(|error| format!("GameInput: {why}; WGI fallback: {error}"))?;
+    Ok(Selection {
+        backend: Backend::Wgi,
+        fallback: Some(why),
+        verified: None,
+    })
+}
+
+/// A temporary opened pad; probes never leave a handle across SDL_Quit.
+struct ProbePad<'a> {
+    api: &'a Api,
+    handle: Gamepad,
+}
+impl Drop for ProbePad<'_> {
+    fn drop(&mut self) {
+        // SAFETY: this guard owns the opened gamepad, on the SDL thread.
+        unsafe { (self.api.close_gamepad)(self.handle) };
+    }
+}
+
+fn gameinput_candidate(api: &Api) -> Result<String, String> {
+    let ids = api
+        .gamepads()
+        .ok_or_else(|| format!("SDL cannot list gamepads: {}", api.error()))?;
+    let mut reason = "no GameInput gamepad was enumerated".to_owned();
+    for id in ids {
+        // SAFETY: an ID SDL just listed, its GUID returned by value.
+        let guid = unsafe { (api.get_gamepad_guid)(id) };
+        if guid.data[14] != b'g' {
+            reason = format!("SDL enumerated {} instead of GameInput", guid.backend());
+            continue;
+        }
+        let handle = unsafe { (api.open_gamepad)(id) };
+        if handle.is_null() {
+            reason = format!("cannot open GameInput gamepad: {}", api.error());
+            continue;
+        }
+        let pad = ProbePad { api, handle };
+        let (connected, supported, name) = unsafe {
+            (
+                (api.gamepad_connected)(pad.handle),
+                (api.get_boolean_property)(
+                    (api.get_gamepad_properties)(pad.handle),
+                    c"SDL.joystick.cap.trigger_rumble".as_ptr(),
+                    false,
+                ),
+                text((api.get_gamepad_name)(pad.handle)),
+            )
+        };
+        if connected && supported {
+            return Ok(format!(
+                "id={id} {name}: GameInput GUID and trigger-rumble capability verified"
+            ));
+        }
+        reason = format!(
+            "GameInput gamepad {name:?}: connected={connected}, trigger_rumble={supported}"
+        );
+    }
+    Err(reason)
+}
+
+fn discover_gameinput(api: &Api, timeout: Duration) -> Result<String, String> {
+    let started = Instant::now();
+    loop {
+        pump();
+        // SAFETY: SDL owner thread; no gamepad slots published yet.
+        unsafe { (api.update_gamepads)() };
+        match gameinput_candidate(api) {
+            Ok(pad) => return Ok(pad),
+            Err(why) if started.elapsed() >= timeout => {
+                return Err(format!(
+                    "{why} ({} ms discovery limit)",
+                    timeout.as_millis()
+                ));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
 }
 
 /// A pad SDL opened, in a slot.
@@ -650,6 +854,8 @@ impl Thread<'_> {
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             tracing::info!(slot, "host pads: connected: {name}");
+            let guid = unsafe { (self.api.get_gamepad_guid)(id) };
+            tracing::info!(slot, id, backend = guid.backend(), "host pads: SDL controller backend (GUID signature)");
             let raw = Raw::read(&self.api, gamepad);
             let mut pad = Pad {
                 id,
@@ -813,6 +1019,8 @@ mod tests {
     thread_local! {
         static CONNECTED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
         static OUTPUT: RefCell<Vec<Output>> = const { RefCell::new(Vec::new()) };
+        static GUID_SIGNATURE: std::cell::Cell<u8> = const { std::cell::Cell::new(b'g') };
+        static INIT_RESULTS: RefCell<std::collections::VecDeque<bool>> = const { RefCell::new(std::collections::VecDeque::new()) };
         static TRIGGER_RESULTS: RefCell<std::collections::VecDeque<bool>> = const { RefCell::new(std::collections::VecDeque::new()) };
     }
 
@@ -885,9 +1093,19 @@ mod tests {
         id != 1
     }
 
+    unsafe extern "C" fn yes() -> bool { true }
+    unsafe extern "C" fn guid(_: u32) -> Guid {
+        let mut guid = Guid::default();
+        guid.data[14] = GUID_SIGNATURE.get();
+        guid
+    }
+
     fn fake_api() -> Api {
         Api {
+            build_support: build_support::Support::Unknown,
             get_version: version,
+            clear_error: yes,
+            get_gamepad_guid: guid,
             set_main_ready: noop,
             set_hint: hint,
             set_hint_priority: hint_priority,
@@ -916,6 +1134,7 @@ mod tests {
     enum Startup {
         Override(String, String, c_int),
         Init(u32),
+        Quit,
     }
 
     thread_local! {
@@ -932,7 +1151,7 @@ mod tests {
 
     unsafe extern "C" fn record_init(flags: u32) -> bool {
         STARTUP.with_borrow_mut(|events| events.push(Startup::Init(flags)));
-        true
+        INIT_RESULTS.with_borrow_mut(|results| results.pop_front().unwrap_or(true))
     }
 
     #[test]
@@ -950,6 +1169,7 @@ mod tests {
             Startup::Override("SDL_JOYSTICK_DIRECTINPUT".into(), "0".into(), 2),
             Startup::Override("SDL_JOYSTICK_GAMEINPUT".into(), "0".into(), 2),
             Startup::Override("SDL_JOYSTICK_WGI".into(), "1".into(), 2),
+            Startup::Override("SDL_JOYSTICK_GAMEINPUT_RAW".into(), "0".into(), 2),
             Startup::Init(SDL_INIT_GAMEPAD),
         ]));
     }
@@ -978,6 +1198,129 @@ mod tests {
         REFUSE_HINT.set(false);
         result.unwrap();
         STARTUP.with_borrow(|events| assert_eq!(events, &[Startup::Init(SDL_INIT_GAMEPAD)]));
+    }
+
+    unsafe extern "C" fn record_quit() {
+        STARTUP.with_borrow_mut(|events| events.push(Startup::Quit));
+    }
+
+    fn selection_api(results: &[bool]) -> Api {
+        STARTUP.with_borrow_mut(Vec::clear);
+        OUTPUT.with_borrow_mut(Vec::clear);
+        REFUSE_HINT.set(false);
+        GUID_SIGNATURE.set(b'g');
+        INIT_RESULTS.with_borrow_mut(|queue| *queue = results.iter().copied().collect());
+        let mut api = fake_api();
+        api.set_hint_priority = record_override;
+        api.init = record_init;
+        api.quit = record_quit;
+        api
+    }
+
+    fn assert_attempts(expected: &[Startup]) {
+        STARTUP.with_borrow(|events| {
+            let actual: Vec<_> = events.iter().filter(|e| !matches!(e, Startup::Override(..))).collect();
+            assert_eq!(actual, expected.iter().collect::<Vec<_>>());
+        });
+    }
+
+    #[test]
+    fn gameinput_is_exclusive_and_retained_only_after_real_pad_verification() {
+        let api = selection_api(&[true]);
+        CONNECTED.with_borrow_mut(|ids| *ids = vec![10]);
+        let selection = select_backend(&api, Backend::GameInputFirst, gameinput_candidate).unwrap();
+        assert_eq!(selection.backend, Backend::GameInput);
+        assert!(selection.fallback.is_none());
+        assert!(selection.verified.unwrap().contains("trigger-rumble capability verified"));
+        assert_attempts(&[Startup::Init(SDL_INIT_GAMEPAD)]);
+        STARTUP.with_borrow(|events| {
+            let overrides: Vec<_> = events.iter().filter_map(|e| match e {
+                Startup::Override(name, value, priority) => Some((name.as_str(), value.as_str(), *priority)),
+                _ => None,
+            }).collect();
+            assert_eq!(overrides, [
+                ("SDL_JOYSTICK_HIDAPI", "0", 2), ("SDL_JOYSTICK_RAWINPUT", "0", 2),
+                ("SDL_XINPUT_ENABLED", "0", 2), ("SDL_JOYSTICK_DIRECTINPUT", "0", 2),
+                ("SDL_JOYSTICK_GAMEINPUT", "1", 2), ("SDL_JOYSTICK_WGI", "0", 2),
+                ("SDL_JOYSTICK_GAMEINPUT_RAW", "0", 2),
+            ]);
+        });
+        assert_eq!(OUTPUT.with_borrow_mut(std::mem::take), [Output::Close(10)]);
+    }
+
+    #[test]
+    fn gameinput_init_failure_cleans_up_once_and_skips_device_probe_before_wgi() {
+        let api = selection_api(&[false, true]);
+        let selection = select_backend(&api, Backend::GameInputFirst, |_| panic!("failed SDL cannot be probed")).unwrap();
+        assert_eq!(selection.backend, Backend::Wgi);
+        assert!(selection.fallback.unwrap().contains("did not start"));
+        assert_attempts(&[Startup::Init(SDL_INIT_GAMEPAD), Startup::Quit, Startup::Init(SDL_INIT_GAMEPAD)]);
+    }
+
+    #[test]
+    fn missing_wrong_backend_and_body_only_pads_all_fall_back_after_quit() {
+        for (ids, signature, expected) in [
+            (vec![], b'g', "no GameInput"),
+            (vec![10], b'x', "XInput instead"),
+            (vec![1], b'g', "trigger_rumble=false"),
+        ] {
+            let api = selection_api(&[true, true]);
+            CONNECTED.with_borrow_mut(|connected| *connected = ids.clone());
+            GUID_SIGNATURE.set(signature);
+            let selection = select_backend(&api, Backend::GameInputFirst, |api| discover_gameinput(api, Duration::ZERO)).unwrap();
+            assert_eq!(selection.backend, Backend::Wgi);
+            assert!(selection.fallback.unwrap().contains(expected));
+            assert_attempts(&[Startup::Init(SDL_INIT_GAMEPAD), Startup::Quit, Startup::Init(SDL_INIT_GAMEPAD)]);
+            assert_eq!(OUTPUT.with_borrow_mut(std::mem::take), if signature == b'g' && !ids.is_empty() { vec![Output::Close(1)] } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn disconnected_or_unopenable_gameinput_pad_is_not_accepted() {
+        unsafe extern "C" fn disconnected(_: Gamepad) -> bool { false }
+        unsafe extern "C" fn cannot_open(_: u32) -> Gamepad { std::ptr::null_mut() }
+        let mut api = selection_api(&[]);
+        CONNECTED.with_borrow_mut(|ids| *ids = vec![10]);
+        api.gamepad_connected = disconnected;
+        assert!(gameinput_candidate(&api).unwrap_err().contains("connected=false"));
+        assert_eq!(OUTPUT.with_borrow_mut(std::mem::take), [Output::Close(10)]);
+        api.open_gamepad = cannot_open;
+        assert!(gameinput_candidate(&api).unwrap_err().contains("cannot open"));
+        assert!(OUTPUT.with_borrow(Vec::is_empty));
+    }
+
+    #[test]
+    fn explicit_backend_diagnostics_do_not_silently_cross_fallback() {
+        let api = selection_api(&[true]);
+        assert!(select_backend(&api, Backend::GameInput, |_| Err("test rejection".into())).unwrap_err().contains("test rejection"));
+        assert_attempts(&[Startup::Init(SDL_INIT_GAMEPAD), Startup::Quit]);
+        for backend in [Backend::Wgi, Backend::Default] {
+            let api = selection_api(&[true]);
+            assert_eq!(select_backend(&api, backend, |_| panic!("no GI attempt requested")).unwrap().backend, backend);
+            assert_attempts(&[Startup::Init(SDL_INIT_GAMEPAD)]);
+        }
+    }
+
+    #[test]
+    fn both_init_failures_are_reported_and_both_attempts_cleaned_up() {
+        let api = selection_api(&[false, false]);
+        let error = select_backend(&api, Backend::GameInputFirst, |_| unreachable!()).unwrap_err();
+        assert!(error.contains("GameInput:") && error.contains("WGI fallback:"));
+        assert_attempts(&[Startup::Init(SDL_INIT_GAMEPAD), Startup::Quit, Startup::Init(SDL_INIT_GAMEPAD), Startup::Quit]);
+    }
+
+    #[test]
+    fn known_legacy_sdl_reports_build_problem_and_goes_directly_to_wgi() {
+        let mut api = selection_api(&[true]);
+        api.build_support = build_support::Support::Legacy;
+        let selected = select_backend(&api, Backend::GameInputFirst, |_| panic!("known unsupported build cannot probe GameInput")).unwrap();
+        assert_eq!(selected.backend, Backend::Wgi);
+        assert!(selected.fallback.unwrap().contains("legacy GameInput SDK headers"));
+        assert_attempts(&[Startup::Init(SDL_INIT_GAMEPAD)]);
+        let api = selection_api(&[]);
+        let api = Api { build_support: build_support::Support::Legacy, ..api };
+        assert!(select_backend(&api, Backend::GameInput, |_| unreachable!()).unwrap_err().contains("legacy GameInput SDK headers"));
+        assert_attempts(&[]);
     }
 
     #[test]

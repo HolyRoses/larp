@@ -63,7 +63,7 @@ pub fn stop_playstation_rumble() -> bool {
 
 /// Whether the shared startup snapshot selected an Xbox/XInput pad.
 pub fn xinput_pad_present() -> bool {
-    matches!(*STARTUP_ROUTE, StartupRoute::Sdl(sdl::Backend::Wgi))
+    matches!(*STARTUP_ROUTE, StartupRoute::Sdl(sdl::Backend::GameInputFirst))
 }
 
 /// An empty XInput slot can take up to ~67 ms to answer. Scan only at startup.
@@ -1122,7 +1122,7 @@ fn startup_route(playstation: bool, xinput: bool) -> StartupRoute {
     if playstation {
         StartupRoute::NativePlayStation
     } else if xinput {
-        StartupRoute::Sdl(sdl::Backend::Wgi)
+        StartupRoute::Sdl(sdl::Backend::GameInputFirst)
     } else {
         StartupRoute::Sdl(sdl::Backend::Default)
     }
@@ -1137,7 +1137,7 @@ static STARTUP_ROUTE: LazyLock<StartupRoute> = LazyLock::new(|| {
     route
 });
 
-/// Prefer native PlayStation HID, WGI for a detected Xbox/XInput pad, and
+/// Prefer native PlayStation HID, GameInput then WGI for Xbox/XInput, and
 /// normal SDL selection for other pads. The choice is fixed for this session.
 fn host() -> (Box<dyn Source>, bool) {
     let route = *STARTUP_ROUTE;
@@ -1157,10 +1157,10 @@ fn host() -> (Box<dyn Source>, bool) {
 
 #[cfg(test)]
 #[test]
-fn startup_routing_preserves_native_playstation_and_only_forces_wgi_for_xinput() {
+fn startup_routing_preserves_native_playstation_and_only_tries_gameinput_for_xinput() {
     assert_eq!(startup_route(true, false), StartupRoute::NativePlayStation);
     assert_eq!(startup_route(true, true), StartupRoute::NativePlayStation);
-    assert_eq!(startup_route(false, true), StartupRoute::Sdl(sdl::Backend::Wgi));
+    assert_eq!(startup_route(false, true), StartupRoute::Sdl(sdl::Backend::GameInputFirst));
     assert_eq!(startup_route(false, false), StartupRoute::Sdl(sdl::Backend::Default));
 }
 
@@ -1177,7 +1177,7 @@ fn sleeping_or_inaccessible_playstation_entries_do_not_override_a_live_xinput_pa
         false // stale path, failed open, or no calibration response
     });
     assert_eq!(attempted, [stale_bt.clone(), usb.clone()]);
-    assert_eq!(startup_route(responding, true), StartupRoute::Sdl(sdl::Backend::Wgi));
+    assert_eq!(startup_route(responding, true), StartupRoute::Sdl(sdl::Backend::GameInputFirst));
     assert_eq!(startup_route(responding, false), StartupRoute::Sdl(sdl::Backend::Default));
 
     let responding = playstation::any_responding_playstation(paths, |path, _| path == usb);
