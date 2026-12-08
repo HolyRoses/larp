@@ -1,4 +1,6 @@
-//! Host pads through SDL3's gamepad API: XInput's pads, and those XInput
+//! Host pads through SDL3's gamepad API. Native PlayStation HID is selected
+//! before this reader starts when a PlayStation pad is detected. Otherwise
+//! SDL reads XInput's pads, and those XInput
 //! does not see, the DualShock 4 and the DualSense over USB and Bluetooth.
 //! `SDL3.dll` is loaded at run time from the folder `LARP_SDL_PATH` names,
 //! else from beside the executable; without it, or when SDL's gamepads do
@@ -60,6 +62,12 @@ const TRIGGER_RUMBLE_RETRY: Duration = Duration::from_millis(16);
 const TRIGGER_DOWN: i16 = 16384;
 
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Backend {
+    Default,
+    Wgi,
+}
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
 /// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
@@ -274,7 +282,7 @@ impl Source for Sdl {
 
 /// Starts SDL on a thread of its own and, once its gamepads run and the pads
 /// there are open, the source over them; why not, when it does not start.
-pub(super) fn start() -> Result<Box<dyn Source>, String> {
+pub(super) fn start(backend: Backend) -> Result<Box<dyn Source>, String> {
     let shared = Arc::new(Shared {
         pads: Mutex::new([None; PADS]),
         rumble: Mutex::new([None; PADS]),
@@ -285,7 +293,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     let theirs = shared.clone();
     std::thread::spawn(move || {
         larp_tracy::thread_name("gameinput: sdl");
-        run(ready, &theirs);
+        run(ready, &theirs, backend);
     });
     match started.recv_timeout(START_WAIT) {
         Ok(Ok(what)) => {
@@ -305,22 +313,26 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
 }
 
 /// SDL loaded, its hints set and its gamepads started.
-fn sdl() -> Result<(Api, String), String> {
+fn sdl(backend: Backend) -> Result<(Api, String), String> {
     let (api, path) = Api::load()?;
-    initialize(&api)?;
+    initialize(&api, backend)?;
     // SAFETY: SDL initialized on this thread.
     let version = unsafe { (api.get_version)() };
     let what = format!(
-        "SDL {}.{}.{} ({}); Windows.Gaming.Input requested",
+        "SDL {}.{}.{} ({}); {}",
         version / 1_000_000,
         version / 1000 % 1000,
         version % 1000,
-        path.display()
+        path.display(),
+        match backend {
+            Backend::Default => "automatic backend selection",
+            Backend::Wgi => "Windows.Gaming.Input requested",
+        }
     );
     Ok((api, what))
 }
 
-fn initialize(api: &Api) -> Result<(), String> {
+fn initialize(api: &Api, backend: Backend) -> Result<(), String> {
     // SAFETY: SDL's functions, called on the one thread that calls SDL, with
     // terminated strings.
     unsafe {
@@ -329,7 +341,7 @@ fn initialize(api: &Api) -> Result<(), String> {
         for (name, value) in HINTS {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
         }
-        for (name, value) in WGI_HINTS {
+        for (name, value) in WGI_HINTS.into_iter().filter(|_| backend == Backend::Wgi) {
             // SDL_HINT_OVERRIDE = 2: do not silently let an inherited hint
             // select the XInput backend that cannot drive these motors.
             if !(api.set_hint_priority)(name.as_ptr(), value.as_ptr(), 2) {
@@ -534,8 +546,8 @@ pub(super) fn shutdown() {
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
 /// ticks until shutdown.
-fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
-    let (api, what) = match sdl() {
+fn run(ready: SyncSender<Result<String, String>>, shared: &Shared, backend: Backend) {
+    let (api, what) = match sdl(backend) {
         Ok(started) => started,
         Err(why) => {
             let _ = ready.send(Err(why));
@@ -930,7 +942,7 @@ mod tests {
         let mut api = fake_api();
         api.set_hint_priority = record_override;
         api.init = record_init;
-        initialize(&api).unwrap();
+        initialize(&api, Backend::Wgi).unwrap();
         STARTUP.with_borrow(|events| assert_eq!(events, &[
             Startup::Override("SDL_JOYSTICK_HIDAPI".into(), "0".into(), 2),
             Startup::Override("SDL_JOYSTICK_RAWINPUT".into(), "0".into(), 2),
@@ -949,10 +961,23 @@ mod tests {
         let mut api = fake_api();
         api.set_hint_priority = record_override;
         api.init = record_init;
-        let result = initialize(&api);
+        let result = initialize(&api, Backend::Wgi);
         REFUSE_HINT.set(false);
         assert!(result.unwrap_err().contains("cannot set SDL_JOYSTICK_HIDAPI"));
         STARTUP.with_borrow(|events| assert!(events.iter().all(|event| !matches!(event, Startup::Init(_)))));
+    }
+
+    #[test]
+    fn ordinary_sdl_startup_does_not_disable_other_controller_backends() {
+        STARTUP.with_borrow_mut(Vec::clear);
+        REFUSE_HINT.set(true); // any attempt to force a backend would fail
+        let mut api = fake_api();
+        api.set_hint_priority = record_override;
+        api.init = record_init;
+        let result = initialize(&api, Backend::Default);
+        REFUSE_HINT.set(false);
+        result.unwrap();
+        STARTUP.with_borrow(|events| assert_eq!(events, &[Startup::Init(SDL_INIT_GAMEPAD)]));
     }
 
     #[test]

@@ -579,7 +579,9 @@ pub(super) fn install_hook() {
     if INSTALLED.swap(true, Ordering::AcqRel) {
         return;
     }
-    CONNECTED_NOW.store(present(), Ordering::Release);
+    // Match prompts and the selected reader. Do not make a second presence
+    // decision that could activate PlayStation hooks in an Xbox/WGI session.
+    CONNECTED_NOW.store(super::playstation_pad_present(), Ordering::Release);
     let dualsense = hooks_enabled();
     let xbox = super::xbox_triggers::can_install();
     if !dualsense && !xbox {
@@ -1084,7 +1086,7 @@ pub(super) fn release_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
+pub(super) use host::{pads_into, rumble, stop_rumble};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1134,14 +1136,25 @@ pub(crate) fn touchpad_map_enabled() -> bool {
     }
 }
 
-/// Whether a PlayStation pad (DualSense, DualSense Edge or DualShock 4) is
-/// connected, read from the HID device paths alone, without opening one:
-/// the runner draws PlayStation prompts at the start when it is (unless
-/// `LARP_PROMPTS=xbox`).
+/// Whether a PlayStation pad actually answers the native reader's feature
+/// request. Windows may list a paired Bluetooth pad while it is switched
+/// off, so a matching HID path alone must not select a controller route.
 /// None with `LARP_DUALSENSE=0`, which reads no PlayStation pad.
 #[cfg(windows)]
 pub(super) fn present() -> bool {
-    mode() != Mode::Off && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
+    mode() != Mode::Off && host::responding_pad()
+}
+
+/// Probe only supported Sony paths, and require a live response. Kept apart
+/// from Windows enumeration so stale Bluetooth entries can be regression-tested.
+pub(super) fn any_responding_playstation<'a>(
+    paths: impl IntoIterator<Item = &'a [u16]>,
+    mut responds: impl FnMut(&[u16], Sony) -> bool,
+) -> bool {
+    paths.into_iter().any(|path| {
+        in_path(&String::from_utf16_lossy(path))
+            .is_some_and(|kind| responds(path, kind))
+    })
 }
 
 /// The PlayStation pad a HID device path names by its vendor and product
@@ -1516,6 +1529,26 @@ mod host {
     /// not answer.
     fn full_reports(handle: HANDLE, pad: Sony, buffer: &mut [u8]) -> bool {
         feature(handle, pad.full_reports_feature(), buffer)
+    }
+
+    /// The same open/calibration-response requirement used by scan(), without
+    /// registering a pad, starting readers, or sending motor/lightbar output.
+    pub(in super::super) fn responding_pad() -> bool {
+        let paths = hid_paths();
+        super::any_responding_playstation(paths.iter().map(Vec::as_slice), |path, kind| {
+            let started = Instant::now();
+            let Some((handle, mut reports, actual, _)) = open(path) else {
+                tracing::info!(pad = kind.name(), "PlayStation startup probe: listed device cannot be opened");
+                return false;
+            };
+            let responding = full_reports(handle, actual, &mut reports.feature);
+            // SAFETY: this probe owns the handle; no read thread was started.
+            unsafe { CloseHandle(handle) };
+            tracing::info!(pad = actual.name(), responding,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "PlayStation startup probe: calibration response");
+            responding
+        })
     }
 
     /// The pad's Bluetooth address, `None` when it does not tell: from its

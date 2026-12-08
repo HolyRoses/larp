@@ -36,9 +36,10 @@ mod stats;
 mod touchpad;
 mod xbox_triggers;
 
-/// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
+/// Whether a PlayStation pad selected native HID at startup. Prompts and
+/// the input reader share this snapshot rather than making different choices.
 pub fn playstation_pad_present() -> bool {
-    playstation::present()
+    matches!(*STARTUP_ROUTE, StartupRoute::NativePlayStation)
 }
 
 /// Whether PlayStation capacitive touchpad world-map navigation should keep
@@ -60,11 +61,14 @@ pub fn stop_playstation_rumble() -> bool {
     }
 }
 
-/// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
-/// any of the four slots right now. Asked once at start for the prompt style:
-/// an empty slot can take up to ~67 ms to answer.
-#[cfg(windows)]
+/// Whether the shared startup snapshot selected an Xbox/XInput pad.
 pub fn xinput_pad_present() -> bool {
+    matches!(*STARTUP_ROUTE, StartupRoute::Sdl(sdl::Backend::Wgi))
+}
+
+/// An empty XInput slot can take up to ~67 ms to answer. Scan only at startup.
+#[cfg(windows)]
+fn scan_xinput_pad_present() -> bool {
     use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
     (0..4u32).any(|slot| {
         let mut state = XINPUT_STATE::default();
@@ -74,7 +78,7 @@ pub fn xinput_pad_present() -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn xinput_pad_present() -> bool {
+fn scan_xinput_pad_present() -> bool {
     false
 }
 
@@ -1108,16 +1112,78 @@ impl State {
     }
 }
 
-/// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way. Only SDL can deliver the Xbox trigger effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupRoute {
+    NativePlayStation,
+    Sdl(sdl::Backend),
+}
+
+fn startup_route(playstation: bool, xinput: bool) -> StartupRoute {
+    if playstation {
+        StartupRoute::NativePlayStation
+    } else if xinput {
+        StartupRoute::Sdl(sdl::Backend::Wgi)
+    } else {
+        StartupRoute::Sdl(sdl::Backend::Default)
+    }
+}
+
+static STARTUP_ROUTE: LazyLock<StartupRoute> = LazyLock::new(|| {
+    let playstation = playstation::present();
+    let xinput = (!playstation).then(scan_xinput_pad_present);
+    let route = startup_route(playstation, xinput.unwrap_or(false));
+    tracing::info!(playstation_responding = playstation, ?xinput, ?route,
+        "host pads: startup controller detection");
+    route
+});
+
+/// Prefer native PlayStation HID, WGI for a detected Xbox/XInput pad, and
+/// normal SDL selection for other pads. The choice is fixed for this session.
 fn host() -> (Box<dyn Source>, bool) {
-    match sdl::start() {
+    let route = *STARTUP_ROUTE;
+    tracing::info!(?route, "host pads: startup controller route (restart to change controller family)");
+    let StartupRoute::Sdl(backend) = route else {
+        tracing::info!("host pads: native PlayStation HID with XInput; SDL bypassed");
+        return (Box::new(host::Host::default()), false);
+    };
+    match sdl::start(backend) {
         Ok(sdl) => (sdl, true),
         Err(why) => {
-            tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            tracing::warn!("host pads: SDL unavailable, using XInput and native PlayStation HID: {why}");
             (Box::new(host::Host::default()), false)
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn startup_routing_preserves_native_playstation_and_only_forces_wgi_for_xinput() {
+    assert_eq!(startup_route(true, false), StartupRoute::NativePlayStation);
+    assert_eq!(startup_route(true, true), StartupRoute::NativePlayStation);
+    assert_eq!(startup_route(false, true), StartupRoute::Sdl(sdl::Backend::Wgi));
+    assert_eq!(startup_route(false, false), StartupRoute::Sdl(sdl::Backend::Default));
+}
+
+#[cfg(test)]
+#[test]
+fn sleeping_or_inaccessible_playstation_entries_do_not_override_a_live_xinput_pad() {
+    let stale_bt: Vec<u16> = "hid#vid&0002054c_pid&0ce6#paired".encode_utf16().collect();
+    let usb: Vec<u16> = "hid#vid_054c&pid_0ce6#usb".encode_utf16().collect();
+    let unrelated: Vec<u16> = "hid#vid_045e&pid_0b12#xbox".encode_utf16().collect();
+    let paths = [unrelated.as_slice(), stale_bt.as_slice(), usb.as_slice()];
+    let mut attempted = Vec::new();
+    let responding = playstation::any_responding_playstation(paths, |path, _| {
+        attempted.push(path.to_vec());
+        false // stale path, failed open, or no calibration response
+    });
+    assert_eq!(attempted, [stale_bt.clone(), usb.clone()]);
+    assert_eq!(startup_route(responding, true), StartupRoute::Sdl(sdl::Backend::Wgi));
+    assert_eq!(startup_route(responding, false), StartupRoute::Sdl(sdl::Backend::Default));
+
+    let responding = playstation::any_responding_playstation(paths, |path, _| path == usb);
+    assert_eq!(startup_route(responding, true), StartupRoute::NativePlayStation);
+    let responding = playstation::any_responding_playstation(paths, |path, _| path == stale_bt);
+    assert_eq!(startup_route(responding, false), StartupRoute::NativePlayStation);
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| {
