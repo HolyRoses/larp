@@ -6,9 +6,9 @@ older package. No binary, SDK, or installer is committed here.
 
 The builder downloads hash-pinned SDL 3.4.20 sources at commit
 `f00dc919ca35b9756316e86c4777392de442f9b2` and Microsoft.GameInput 3.5.283. It
-extracts only the public GameInput v3 header, compiles SDL with that header first
-on its include path, validates it with C++, and retains GameInput, WGI, HIDAPI
-and XInput. SDL's stock C-only header probe cannot validate the modern C++ header,
+extracts the public GameInput v3 header and its complete leading MIT notice,
+compiles SDL with that header first on its include path, validates it with C++,
+and retains GameInput, WGI, HIDAPI and XInput. SDL's stock C-only header probe cannot validate the modern C++ header,
 so `HAVE_GAMEINPUT_H` is overridden only alongside a mandatory C++ assertion.
 No SDL controller logic is patched. A local capability export
 `LARP_SDL_GameInputSDKVersion()` reports the SDK API version without loading a
@@ -47,7 +47,8 @@ python3 tools/sdl/package-runtime.py \
 Exclude `SDL3.dll`, `SDL3-build.json`, `SDL-LICENSE.txt` and
 `GameInput-header-LICENSE.txt` when cloning an old runtime folder. The packaging
 helper rejects a mismatched hash, absent modern SDK metadata/capability export,
-missing WGI/HIDAPI, wrong architecture, or an already populated SDL destination.
+missing WGI/HIDAPI, wrong architecture, missing/truncated GameInput header
+license, or an already populated SDL destination.
 It never silently falls back to an inherited DLL. Include the manifest in the
 release's build records. Existing Rust/shader build commands are unchanged.
 
@@ -60,8 +61,20 @@ failures point to this source builder. A modern marker still requires successful
 runtime/controller verification; WGI fallback and native PlayStation priority
 are retained. No new environment variables or game settings are introduced.
 
-The SDL license is zlib; the pinned public GameInput header carries an MIT
-license. The builder does not extract or distribute the proprietary runtime or
-MSI. Build output is not evidence of physical input/rumble correctness: run the
+The SDL license is zlib. `GameInput-header-LICENSE.txt` contains the complete
+MIT notice from `native/include/GameInput.h` in the pinned GameInput package,
+including its copyright, permission condition and warranty disclaimer. The
+builder verifies that notice against a pinned SHA-256 and records its source
+and hash in the build manifest. The packager requires the same verified notice
+before copying any runtime files; older manifests remain usable when the full
+verified notice is present.
+
+The NuGet package's separate `LICENSE.txt` contains Microsoft GameInput
+redistributable terms, rather than the header's MIT notice, and is not substituted
+for it. The builder does not extract or distribute the GameInput runtime or
+MSI. This notice-validation change does not require recompiling an existing SDL
+DLL whose full header notice already passes verification.
+
+Build output is not evidence of physical input/rumble correctness: run the
 controller probe on native Windows and test both GameInput and WGI, followed by
 native PlayStation startup selection.

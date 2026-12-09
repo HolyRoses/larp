@@ -6,6 +6,9 @@ silently inherited or replaced; exclude SDL3.dll when copying the runtime base.
 import argparse, hashlib, json, shutil, struct
 from pathlib import Path
 
+# The complete MIT header notice from the builder's pinned GameInput package.
+GAMEINPUT_HEADER_LICENSE_SHA256 = 'fc5eaafe3199554a9a66f5163c269377c9f32ba7d08ba78ca9f140b827838a74'
+
 def sha(path): return hashlib.sha256(path.read_bytes()).hexdigest()
 
 def copy_runtime(source, destination):
@@ -20,8 +23,12 @@ def copy_runtime(source, destination):
     if not {'GameInput','WGI','HIDAPI'}.issubset(manifest.get('features',[])):raise ValueError('SDL build must preserve WGI and HIDAPI')
     if sha(dll)!=manifest.get('dll_sha256'):raise ValueError('SDL DLL hash does not match its build manifest')
     if b'LARP_SDL_GameInputSDKVersion\0' not in data:raise ValueError('Missing embedded SDK capability export')
-    files=['SDL3.dll','SDL3-build.json','SDL-LICENSE.txt']
-    if (source/'GameInput-header-LICENSE.txt').is_file():files.append('GameInput-header-LICENSE.txt')
+    notice=source/'GameInput-header-LICENSE.txt'
+    if not notice.is_file():raise ValueError('Missing runtime file: GameInput-header-LICENSE.txt')
+    license_hash=sha(notice)
+    if license_hash!=GAMEINPUT_HEADER_LICENSE_SHA256:raise ValueError('GameInput header license is incomplete or does not match the pinned SDK notice')
+    if manifest.get('gameinput_header_license_sha256',license_hash)!=license_hash:raise ValueError('GameInput header license hash does not match its build manifest')
+    files=['SDL3.dll','SDL3-build.json','SDL-LICENSE.txt','GameInput-header-LICENSE.txt']
     for name in files:
         if not (source/name).is_file():raise ValueError(f'Missing runtime file: {name}')
         if (destination/name).exists():raise ValueError(f'Output already contains {name}; do not inherit old SDL files')

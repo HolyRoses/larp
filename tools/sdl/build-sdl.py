@@ -12,6 +12,21 @@ ASSETS = {
  'gameinput.nupkg': ('https://api.nuget.org/v3-flatcontainer/microsoft.gameinput/3.5.283/microsoft.gameinput.3.5.283.nupkg', 'b5988cb8ff9d7009b6ddf6ad4e3ff87e91b00cc17ffcd5d628dabc21c208f100'),
 }
 
+# Full leading MIT notice in native/include/GameInput.h from the pinned package.
+GAMEINPUT_HEADER_LICENSE_SHA256 = 'fc5eaafe3199554a9a66f5163c269377c9f32ba7d08ba78ca9f140b827838a74'
+
+def gameinput_header_license(header):
+    """Keep the entire pinned MIT notice, without depending on a header guard."""
+    end = 0
+    for line in header.splitlines(keepends=True):
+        if line.strip() and not line.startswith(b'//'):
+            break
+        end += len(line)
+    notice = header[:end]
+    if hashlib.sha256(notice).hexdigest() != GAMEINPUT_HEADER_LICENSE_SHA256:
+        raise RuntimeError('Pinned GameInput header is missing its complete MIT license notice')
+    return notice
+
 def sha(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
 def run(args, log, env=None):
@@ -49,8 +64,9 @@ def build(args):
         # Only the public modern header is needed. Do not extract an installer
         # or gameinput.dll, and never install/alter the Windows runtime here.
         header=archive.read('native/include/GameInput.h')
+        notice=gameinput_header_license(header)
         (sdk/'gameinput.h').write_bytes(header)
-        (work/'GameInput-header-LICENSE.txt').write_bytes(header.split(b'#pragma once')[0])
+        (work/'GameInput-header-LICENSE.txt').write_bytes(notice)
     # CMake's upstream C probe cannot accept the modern C++-only SDK header.
     # Force header detection only in conjunction with the C++ compile assertion
     # below; an old/missing header must fail the build rather than produce v0.
@@ -94,7 +110,7 @@ target_sources(SDL3-shared PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/larp_gameinput_b
     out.mkdir(parents=True)
     shutil.copy2(dll,out/'SDL3.dll');shutil.copy2(source/'LICENSE.txt',out/'SDL-LICENSE.txt')
     shutil.copy2(work/'GameInput-header-LICENSE.txt',out/'GameInput-header-LICENSE.txt')
-    manifest={'format':1,'sdl_version':'3.4.20','sdl_commit':SDL_COMMIT,'gameinput_package':'Microsoft.GameInput 3.5.283','gameinput_sdk_api':3,'target':'x86_64-pc-windows-msvc','dll_sha256':sha(dll),'features':['GameInput','WGI','HIDAPI'],'assets':{name:{'url':url,'sha256':digest} for name,(url,digest) in ASSETS.items()},'local_changes':['Modern C++ header validation','Export LARP_SDL_GameInputSDKVersion; no SDL controller logic changes'],'configure_command':list(map(str,command))}
+    manifest={'format':1,'sdl_version':'3.4.20','sdl_commit':SDL_COMMIT,'gameinput_package':'Microsoft.GameInput 3.5.283','gameinput_sdk_api':3,'gameinput_header_license_source':'Microsoft.GameInput 3.5.283:native/include/GameInput.h','gameinput_header_license_sha256':GAMEINPUT_HEADER_LICENSE_SHA256,'target':'x86_64-pc-windows-msvc','dll_sha256':sha(dll),'features':['GameInput','WGI','HIDAPI'],'assets':{name:{'url':url,'sha256':digest} for name,(url,digest) in ASSETS.items()},'local_changes':['Modern C++ header validation','Export LARP_SDL_GameInputSDKVersion; no SDL controller logic changes'],'configure_command':list(map(str,command))}
     (out/'SDL3-build.json').write_text(json.dumps(manifest,indent=2)+'\n')
     print('Built:',out,flush=True)
 
