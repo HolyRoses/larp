@@ -120,6 +120,14 @@ Notes:
 - **Input starts once pipeline compilation reaches 100 %**, the same as for any pad.
 - **A DualSense read by SDL gets no native adaptive triggers or light bar effects** (see section 2). Connect it before launching so the native PlayStation route is selected; `SDL3.dll` can stay installed.
 
+### Nintendo Switch Pro prompts
+
+With both `LARP_PROMPTS=auto` and `LARP_CONTROLS=auto`, using a Switch Pro identified by SDL selects Nintendo labels automatically. Keyboard/mouse or another active controller selects its corresponding style again, including prompts already on screen. Labels follow physical positions: Xbox A/B/X/Y become Nintendo B/A/Y/X, LB/RB become L/R, LT/RT become ZL/ZR, and Menu/View become +/−. Gameplay button bindings are unchanged.
+
+SDL reports the controller family with each slot's input snapshot, so another pad reusing a disconnected Switch Pro's slot does not inherit Nintendo prompts. A generic controller or a remapper exposing an Xbox device retains Xbox prompts. Backend routing still follows the startup controller selection.
+
+The **Button icons** setting also offers **Nintendo** for a fixed style at the next launch; `LARP_PROMPTS=nintendo` (aliases `switch`, `switch-pro`) does the same.
+
 ### Xbox Impulse Triggers
 
 Startup routing selects native HID when a PlayStation controller can be opened and answers the native reader's calibration feature request. A listed Sony HID path alone is insufficient: Windows can retain paired Bluetooth devices while switched off, and those stale/inaccessible entries must not override an active Xbox controller. The probe uses the same open/response criterion as the native reader and closes its temporary handle without starting a reader or sending motor/lightbar output. Startup logs record probe responses and the selected route.

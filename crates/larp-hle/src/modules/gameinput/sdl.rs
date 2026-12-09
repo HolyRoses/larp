@@ -38,7 +38,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock, xbox_triggers,
+    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, LastInput, host, lock, xbox_triggers,
 };
 
 mod build_support;
@@ -198,6 +198,7 @@ api! {
     open_gamepad: c"SDL_OpenGamepad" => unsafe extern "C" fn(u32) -> Gamepad,
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
+    get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
     get_gamepad_guid: c"SDL_GetGamepadGUIDForID" => unsafe extern "C" fn(u32) -> Guid,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
@@ -276,10 +277,18 @@ unsafe fn text(s: *const c_char) -> String {
     }
 }
 
+/// SDL_GamepadType from the pinned SDL 3.4 headers. Do not infer a family
+/// from a device name, or classify unrelated/unknown types as Nintendo.
+fn input_kind(gamepad_type: c_int) -> LastInput {
+    const NINTENDO_SWITCH_PRO: c_int = 7;
+    if gamepad_type == NINTENDO_SWITCH_PRO { LastInput::NintendoPad } else { LastInput::Pad }
+}
+
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
     state: PadState,
+    input: LastInput,
     /// What is down, in [`Packets`]' layout.
     down: u32,
     /// The changes of the slot's state the thread has seen.
@@ -306,7 +315,7 @@ impl Source for Sdl {
             self.packets.gone(slot);
             return None;
         };
-        self.packets.read(slot, pad.changes, pad.down, &pad.state);
+        self.packets.read_as(slot, pad.changes, pad.down, &pad.state, pad.input);
         Some(pad.state)
     }
 
@@ -569,6 +578,7 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    input: LastInput,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
@@ -853,7 +863,10 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
+            // SAFETY: this thread owns the opened SDL gamepad.
+            let gamepad_type = unsafe { (self.api.get_gamepad_type)(gamepad) };
+            let input = input_kind(gamepad_type);
+            tracing::info!(slot, gamepad_type, ?input, "host pads: connected: {name}");
             let guid = unsafe { (self.api.get_gamepad_guid)(id) };
             tracing::info!(slot, id, backend = guid.backend(), "host pads: SDL controller backend (GUID signature)");
             let raw = Raw::read(&self.api, gamepad);
@@ -861,6 +874,7 @@ impl Thread<'_> {
                 id,
                 gamepad,
                 name,
+                input,
                 raw,
                 rumble: None,
                 trigger_support: None,
@@ -901,6 +915,7 @@ impl Thread<'_> {
         *lock(&self.shared.pads) = std::array::from_fn(|slot| {
             self.pads[slot].as_ref().map(|pad| Snapshot {
                 state: pad.raw.state(),
+                input: pad.input,
                 down: pad.raw.down(),
                 changes: self.changes[slot],
             })
@@ -1074,6 +1089,9 @@ mod tests {
     }
     unsafe extern "C" fn free(_: *mut c_void) {}
     unsafe extern "C" fn events(_: bool) {}
+    unsafe extern "C" fn gamepad_type(pad: Gamepad) -> c_int {
+        if pad.addr() == 20 { 7 } else { 3 }
+    }
     unsafe extern "C" fn name(_: Gamepad) -> *const c_char {
         std::ptr::null()
     }
@@ -1121,6 +1139,7 @@ mod tests {
             close_gamepad: close,
             gamepad_connected: connected,
             get_gamepad_name: name,
+            get_gamepad_type: gamepad_type,
             get_gamepad_button: button,
             get_gamepad_axis: axis,
             rumble_gamepad: body_rumble,
@@ -1324,6 +1343,36 @@ mod tests {
     }
 
     #[test]
+    fn nintendo_identity_travels_with_each_slot_and_does_not_survive_replacement() {
+        unsafe extern "C" fn south(_: Gamepad, button: c_int) -> bool { button == 0 }
+        let api = Api { get_gamepad_button: south, ..fake_api() };
+        let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
+        let mut thread = Thread {
+            api, shared: &shared, effects: None, pads: [const { None }; PADS],
+            changes: [0; PADS], refused: Vec::new(), rumble_refused: false,
+        };
+        let connect = |ids: &[u32]| CONNECTED.with_borrow_mut(|connected| *connected = ids.to_vec());
+        connect(&[20, 21]); // fake SDL identifies 20 as Switch Pro, 21 as Xbox
+        thread.tick();
+        let first = *lock(&shared.pads);
+        assert_eq!(first[0].unwrap().input, LastInput::NintendoPad);
+        assert_eq!(first[1].unwrap().input, LastInput::Pad);
+        assert_eq!(first[0].unwrap().state.buttons, A, "south remains title A on Nintendo");
+        assert_eq!(first[1].unwrap().state.buttons, A);
+        connect(&[21]);
+        thread.tick();
+        assert!(lock(&shared.pads)[0].is_none());
+        assert_eq!(lock(&shared.pads)[1].unwrap().input, LastInput::Pad);
+        connect(&[22]); // a different non-Nintendo pad reuses slot zero
+        thread.tick();
+        assert_eq!(lock(&shared.pads)[0].unwrap().input, LastInput::Pad);
+        assert!(lock(&shared.pads)[1].is_none());
+        thread.stop();
+        connect(&[]);
+        OUTPUT.with_borrow_mut(Vec::clear);
+    }
+
+    #[test]
     fn trigger_capability_and_motor_output_follow_hotplug_and_shutdown() {
         let api = fake_api();
         let shared = Shared {
@@ -1426,7 +1475,7 @@ mod tests {
     fn failed_trigger_writes_retry_without_losing_stops_or_blocking_new_levels() {
         let api = fake_api();
         let make_pad = || Pad {
-            id: 10, gamepad: std::ptr::without_provenance_mut(10), name: "test".into(),
+            id: 10, gamepad: std::ptr::without_provenance_mut(10), name: "test".into(), input: LastInput::Pad,
             raw: Raw::default(), rumble: None, trigger_support: Some(true),
             trigger_rumble: None, trigger_rumble_refused: false, trigger_retry: None,
         };
