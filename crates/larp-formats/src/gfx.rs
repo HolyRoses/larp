@@ -420,7 +420,12 @@ impl<'a> Movie<'a> {
         let defined = self
             .tags
             .iter()
-            .filter(|tag| matches!(tag.code, DEFINE_SHAPE_3 | DEFINE_SPRITE | DEFINE_BUTTON | DEFINE_BUTTON_2))
+            .filter(|tag| {
+                matches!(
+                    tag.code,
+                    DEFINE_SHAPE_3 | DEFINE_SPRITE | DEFINE_BUTTON | DEFINE_BUTTON_2
+                )
+            })
             .filter_map(|tag| u16_at(self.bytes.get(tag.body.clone())?, 0));
         let named = self.classes()?.into_iter().map(|(id, _)| id);
         Some(defined.chain(named).max().unwrap_or(0))
@@ -431,12 +436,20 @@ impl<'a> Movie<'a> {
     /// exported under its class name, with `abc` (a `DoABC` body, as
     /// [`crate::abc::Abc`] makes) defining those classes. The new tags
     /// go before the first `ShowFrame` (or the end, in a movie without
-    /// one); every other tag is as it was. `None`
+    /// one). `live_classes` names existing asset classes replaced by `abc`:
+    /// their old ABC QNames are moved aside, and their original asset
+    /// bindings are emitted after the replacement classes are defined.
+    /// Every other tag is as it was. `None`
     /// when a sprite is not one `DefineSprite` of its movie, places anything
     /// but shapes each defined once there, uses `PlaceObject3`, or the ids
     /// run out.
     #[must_use]
-    pub fn with_sprite_copies(&self, copies: &[SpriteCopy], abc: &[u8]) -> Option<Vec<u8>> {
+    pub fn with_sprite_copies(
+        &self,
+        copies: &[SpriteCopy],
+        abc: &[u8],
+        live_classes: &[&[u8]],
+    ) -> Option<Vec<u8>> {
         let mut next = self.highest_character()?.checked_add(1)?;
         let mut take = || {
             let id = next;
@@ -453,7 +466,9 @@ impl<'a> Movie<'a> {
             for tag in tags(body, 4..body.len())? {
                 let at = match tag.code {
                     PLACE_OBJECT => tag.body.start,
-                    PLACE_OBJECT_2 if body.get(tag.body.start)? & PLACE_NAMES_CHARACTER != 0 => tag.body.start + 3,
+                    PLACE_OBJECT_2 if body.get(tag.body.start)? & PLACE_NAMES_CHARACTER != 0 => {
+                        tag.body.start + 3
+                    }
                     PLACE_OBJECT_2 => continue,
                     PLACE_OBJECT_3 | DEFINE_BUTTON | DEFINE_BUTTON_2 => return None,
                     _ => continue,
@@ -499,9 +514,29 @@ impl<'a> Movie<'a> {
             .or_else(|| self.tags.iter().find(|tag| tag.code == END))?
             .start;
         let mut out = Vec::with_capacity(self.bytes.len() + added.len());
-        out.extend(self.bytes.get(..show_frame)?);
-        out.extend(added);
-        out.extend(self.bytes.get(show_frame..)?);
+        let mut bindings = Vec::new();
+        out.extend(self.bytes.get(..self.first)?);
+        for tag in &self.tags {
+            if tag.start == show_frame {
+                out.extend(&added);
+                out.append(&mut bindings);
+            }
+            let raw = self.bytes.get(tag.start..tag.body.end)?;
+            if !live_classes.is_empty()
+                && tag.start < show_frame
+                && matches!(tag.code, EXPORT_ASSETS | SYMBOL_CLASS)
+            {
+                bindings.extend(raw);
+            } else if !live_classes.is_empty() && tag.code == DO_ABC {
+                let renamed = crate::abc::rename_asset_classes(
+                    self.bytes.get(tag.body.clone())?,
+                    live_classes,
+                )?;
+                out.extend(tag_bytes(DO_ABC, &renamed)?);
+            } else {
+                out.extend(raw);
+            }
+        }
         let len = u32::try_from(out.len()).ok()?.to_le_bytes();
         out.get_mut(4..8)?.copy_from_slice(&len);
         Some(out)

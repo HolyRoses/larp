@@ -126,6 +126,8 @@ With both `LARP_PROMPTS=auto` and `LARP_CONTROLS=auto`, using a Switch Pro ident
 
 SDL reports the controller family with each slot's input snapshot, so another pad reusing a disconnected Switch Pro's slot does not inherit Nintendo prompts. A generic controller or a remapper exposing an Xbox device retains Xbox prompts. Backend routing still follows the startup controller selection.
 
+Original icon asset classes also follow the live style, including UI elements that cache an exported class instead of looking it up again. Image consumers that do not execute the UI scripts retain stock Xbox artwork rather than a keyboard-styled snapshot. Movies outside the supported icon namespace are left untouched.
+
 The **Button icons** setting also offers **Nintendo** for a fixed style at the next launch; `LARP_PROMPTS=nintendo` (aliases `switch`, `switch-pro`) does the same.
 
 ### Xbox Impulse Triggers
