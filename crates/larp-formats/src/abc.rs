@@ -27,7 +27,7 @@ pub fn put_u30(out: &mut Vec<u8>, mut value: u32) {
 /// the local name changes; all other multinames, pool indices and bytecode
 /// remain intact. This frees an asset class name for a live replacement
 /// without changing unrelated classes that share the same local-name string.
-pub fn rename_asset_classes(body: &[u8], names: &[&[u8]]) -> Option<Vec<u8>> {
+pub(crate) fn rename_asset_classes(body: &[u8], names: &[&[u8]]) -> Option<Vec<u8>> {
     fn uint(bytes: &[u8], at: &mut usize) -> Option<u32> {
         let mut value = 0u32;
         for shift in (0..35).step_by(7) {
@@ -511,10 +511,7 @@ impl Abc {
             abc.push(0x01);
             abc.push(0);
             put_u30(&mut abc, class.constructor);
-            put_u30(
-                &mut abc,
-                u32::try_from(class.slots.len() + class.methods.len()).ok()?,
-            );
+            put_u30(&mut abc, u32::try_from(class.slots.len() + class.methods.len()).ok()?);
             for &slot in &class.slots {
                 // A slot of no type and no value, numbered by the VM.
                 put_u30(&mut abc, slot);
@@ -540,11 +537,7 @@ impl Abc {
             put_u30(&mut abc, u32::try_from(index).ok()?);
         }
         put_u30(&mut abc, u32::try_from(self.methods.len()).ok()?);
-        let scope_of_script = |method: usize| {
-            scripts
-                .iter()
-                .find(|&&(script, _)| script as usize == method)
-        };
+        let scope_of_script = |method: usize| scripts.iter().find(|&&(script, _)| script as usize == method);
         for (index, method) in self.methods.iter().enumerate() {
             put_u30(&mut abc, u32::try_from(index).ok()?);
             put_u30(&mut abc, method.max_stack);

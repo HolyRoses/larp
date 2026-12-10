@@ -962,7 +962,7 @@ mod tests {
             None => 0,
             Some(Style::KeyCaps) => 1,
             Some(Style::PlayStation) => 2,
-        Some(Style::Nintendo) => 3,
+            Some(Style::Nintendo) => 3,
         };
         WANTED.store(code, Ordering::Relaxed);
     }
@@ -1080,14 +1080,13 @@ mod tests {
         // With the lookup hook installed, an importer that caches the
         // original exported class receives the same live movie regardless
         // of the input device at load time. Its probe selects the style.
-        struct ResetLinkage;
+        struct ResetLinkage(bool);
         impl Drop for ResetLinkage {
             fn drop(&mut self) {
-                super::LIVE_LINKAGE.store(false, Ordering::Release);
+                super::LIVE_LINKAGE.store(self.0, Ordering::Release);
             }
         }
-        let _reset = ResetLinkage;
-        super::LIVE_LINKAGE.store(true, Ordering::Release);
+        let _reset = ResetLinkage(super::LIVE_LINKAGE.swap(true, Ordering::AcqRel));
         ask(0, &name, &two);
         want(Some(Style::KeyCaps));
         let cached_tip = ask(3, &name, &two);
