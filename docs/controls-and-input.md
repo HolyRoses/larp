@@ -121,13 +121,15 @@ Notes:
 - **Input starts once pipeline compilation reaches 100 %**, the same as for any pad.
 - **A DualSense read by SDL gets no native adaptive triggers or light bar effects** (see section 2). Connect it before launching so the native PlayStation route is selected; `SDL3.dll` can stay installed.
 
-### Nintendo Switch Pro prompts
+### Nintendo Switch Pro and paired Joy-Con prompts
 
-With both `LARP_PROMPTS=auto` and `LARP_CONTROLS=auto`, using a Switch Pro identified by SDL selects Nintendo labels automatically. Keyboard/mouse or another active controller selects its corresponding style again, including prompts already on screen. Labels follow physical positions: Xbox A/B/X/Y become Nintendo B/A/Y/X, LB/RB become L/R, LT/RT become ZL/ZR, and Menu/View become +/−. Gameplay button bindings are unchanged.
+With both `LARP_PROMPTS=auto` and `LARP_CONTROLS=auto`, using a Switch Pro or a paired Joy-Con controller identified by SDL selects Nintendo labels automatically. Keyboard/mouse or another active controller selects its corresponding style again, including prompts already on screen. Labels follow physical positions: Xbox A/B/X/Y become Nintendo B/A/Y/X, LB/RB become L/R, LT/RT become ZL/ZR, and Menu/View become +/−. Gameplay button bindings are unchanged.
 
-SDL reports the controller family with each slot's input snapshot, so another pad reusing a disconnected Switch Pro's slot does not inherit Nintendo prompts. A generic controller or a remapper exposing an Xbox device retains Xbox prompts. Backend routing still follows the startup controller selection.
+SDL reports the controller family with each slot's input snapshot, so another pad reusing a disconnected Switch Pro or Joy-Con pair's slot does not inherit Nintendo prompts. A generic controller or a remapper exposing an Xbox device retains Xbox prompts. Backend routing still follows the startup controller selection.
 
 Original icon asset classes also follow the live style, including UI elements that cache an exported class instead of looking it up again. Image consumers that do not execute the UI scripts retain stock Xbox artwork rather than a keyboard-styled snapshot. Movies outside the supported icon namespace are left untouched.
+
+Pair both Joy-Cons with Windows over Bluetooth. With SDL's default HIDAPI settings, they appear to the game as one **Nintendo Switch Joy-Con (L/R)** controller and use the same Nintendo labels. Individual Joy-Cons are not automatically assigned this style because their layouts differ.
 
 The **Button icons** setting also offers **Nintendo** for a fixed style at the next launch; `LARP_PROMPTS=nintendo` (aliases `switch`, `switch-pro`) does the same.
 

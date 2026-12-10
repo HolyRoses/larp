@@ -281,7 +281,11 @@ unsafe fn text(s: *const c_char) -> String {
 /// from a device name, or classify unrelated/unknown types as Nintendo.
 fn input_kind(gamepad_type: c_int) -> LastInput {
     const NINTENDO_SWITCH_PRO: c_int = 7;
-    if gamepad_type == NINTENDO_SWITCH_PRO { LastInput::NintendoPad } else { LastInput::Pad }
+    const NINTENDO_SWITCH_JOYCON_PAIR: c_int = 10;
+    match gamepad_type {
+        NINTENDO_SWITCH_PRO | NINTENDO_SWITCH_JOYCON_PAIR => LastInput::NintendoPad,
+        _ => LastInput::Pad,
+    }
 }
 
 /// A slot's pad as the poll reads it.
@@ -1090,7 +1094,11 @@ mod tests {
     unsafe extern "C" fn free(_: *mut c_void) {}
     unsafe extern "C" fn events(_: bool) {}
     unsafe extern "C" fn gamepad_type(pad: Gamepad) -> c_int {
-        if pad.addr() == 20 { 7 } else { 3 }
+        match pad.addr() {
+            20 => 7, // Switch Pro
+            23 => 10, // paired Joy-Cons
+            _ => 3, // Xbox
+        }
     }
     unsafe extern "C" fn name(_: Gamepad) -> *const c_char {
         std::ptr::null()
@@ -1343,6 +1351,17 @@ mod tests {
     }
 
     #[test]
+    fn nintendo_prompts_accept_switch_pro_and_paired_joycons_only() {
+        for kind in [7, 10] {
+            assert_eq!(input_kind(kind), LastInput::NintendoPad);
+        }
+        // Individual Joy-Cons (8/9) and GameCube (11) have different layouts.
+        for kind in [-1, 0, 1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 255, c_int::MAX] {
+            assert_eq!(input_kind(kind), LastInput::Pad, "SDL type {kind}");
+        }
+    }
+
+    #[test]
     fn nintendo_identity_travels_with_each_slot_and_does_not_survive_replacement() {
         unsafe extern "C" fn south(_: Gamepad, button: c_int) -> bool { button == 0 }
         let api = Api { get_gamepad_button: south, ..fake_api() };
@@ -1363,7 +1382,16 @@ mod tests {
         thread.tick();
         assert!(lock(&shared.pads)[0].is_none());
         assert_eq!(lock(&shared.pads)[1].unwrap().input, LastInput::Pad);
-        connect(&[22]); // a different non-Nintendo pad reuses slot zero
+        connect(&[23, 21]); // a combined Joy-Con pair reuses the Pro's slot
+        thread.tick();
+        let paired = *lock(&shared.pads);
+        assert_eq!(paired[0].unwrap().input, LastInput::NintendoPad);
+        assert_eq!(paired[0].unwrap().state.buttons, A, "paired Joy-Con south stays title A");
+        assert_eq!(paired[1].unwrap().input, LastInput::Pad);
+        connect(&[21]);
+        thread.tick();
+        assert!(lock(&shared.pads)[0].is_none());
+        connect(&[22]); // a non-Nintendo pad reuses the Joy-Con pair's slot
         thread.tick();
         assert_eq!(lock(&shared.pads)[0].unwrap().input, LastInput::Pad);
         assert!(lock(&shared.pads)[1].is_none());
