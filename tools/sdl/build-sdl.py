@@ -3,7 +3,7 @@
 Requires CMake and a C++ toolchain: VS 2022+ on Windows, or clang-cl/lld + an
 existing cargo-xwin SDK on macOS/Linux. Downloads only pinned SDL/SDK sources.
 """
-import argparse, hashlib, json, os, platform, shutil, struct, subprocess, tarfile, urllib.request, zipfile
+import argparse, hashlib, json, os, platform, shutil, struct, subprocess, tarfile, tempfile, urllib.request, zipfile
 from pathlib import Path
 
 SDL_COMMIT = 'f00dc919ca35b9756316e86c4777392de442f9b2'
@@ -29,6 +29,32 @@ def gameinput_header_license(header):
 
 def sha(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
+def asset(work, name, url, digest, offline):
+    """Accept only hash-verified cache entries; failed downloads never become cache."""
+    path = work / name
+    if not path.exists():
+        recovery = f'preseed {path} with SHA-256 {digest} from {url}, then retry with --offline'
+        if offline:
+            raise RuntimeError(f'Offline source archive missing: {recovery}')
+        partial = None
+        try:
+            print('Downloading', url, flush=True)
+            with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'larp-sdl-source-builder'}), timeout=90) as response:
+                with tempfile.NamedTemporaryFile(dir=work, prefix=name + '.', delete=False) as target:
+                    partial = Path(target.name)
+                    shutil.copyfileobj(response, target)
+            if sha(partial) != digest:
+                raise RuntimeError(f'Checksum mismatch: {url}')
+            partial.replace(path)
+        except OSError as error:
+            raise RuntimeError(f'Cannot download {name}: {error}. Check network access or {recovery}') from error
+        finally:
+            if partial is not None:
+                partial.unlink(missing_ok=True)
+    if sha(path) != digest:
+        raise RuntimeError(f'Checksum mismatch: {path}; remove it and supply the pinned archive')
+    return path
+
 def run(args, log, env=None):
     print('Running:', ' '.join(map(str,args)), flush=True)
     with log.open('w') as output:
@@ -45,12 +71,7 @@ def build(args):
     out=args.output.resolve()
     if out.exists(): raise RuntimeError(f'Output already exists; choose a new folder: {out}')
     for name,(url,digest) in ASSETS.items():
-        path=work/name
-        if not path.exists():
-            print('Downloading',url,flush=True)
-            with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'larp-sdl-source-builder'}),timeout=90) as response,path.open('wb') as target:
-                shutil.copyfileobj(response,target)
-        if sha(path)!=digest: raise RuntimeError(f'Checksum mismatch: {path}')
+        asset(work, name, url, digest, args.offline)
     source=work/'source'
     if source.exists(): raise RuntimeError('Use a fresh work directory (source already exists)')
     unpack=work/'unpack';unpack.mkdir()
@@ -121,5 +142,6 @@ if __name__=='__main__':
     parser.add_argument('--xwin',type=Path)
     parser.add_argument('--llvm',type=Path,default=Path('/opt/homebrew/opt/llvm/bin'))
     parser.add_argument('--lld',type=Path,default=Path('/opt/homebrew/opt/lld/bin'))
+    parser.add_argument('--offline', action='store_true', help='Use only verified archives already present in --work')
     parser.add_argument('--jobs',default='6')
     build(parser.parse_args())

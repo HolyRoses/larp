@@ -7,7 +7,7 @@ use super::{PADS, ps5_trigger::Trigger};
 
 const ENV: &str = "LARP_XBOX_TRIGGER_EFFECTS";
 
-static START_ENABLED: LazyLock<bool> = LazyLock::new(|| super::playstation::env_flag(ENV));
+static START_ENABLED: LazyLock<bool> = LazyLock::new(|| larp_core::switch::on(ENV));
 pub(super) static HOOK_READY: AtomicBool = AtomicBool::new(false);
 
 /// A launcher override can disable the capture hook. Without it the menu can enable output live.
@@ -22,7 +22,7 @@ pub(super) fn hook_ready() -> bool {
 
 pub(super) fn log_enabled() -> bool {
     static LOG: LazyLock<bool> =
-        LazyLock::new(|| super::playstation::env_flag("LARP_PAD_EFFECTS_LOG"));
+        LazyLock::new(|| larp_core::switch::on("LARP_PAD_EFFECTS_LOG"));
     *LOG
 }
 

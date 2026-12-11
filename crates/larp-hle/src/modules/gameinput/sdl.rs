@@ -198,9 +198,9 @@ api! {
     open_gamepad: c"SDL_OpenGamepad" => unsafe extern "C" fn(u32) -> Gamepad,
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
-    get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
     get_gamepad_guid: c"SDL_GetGamepadGUIDForID" => unsafe extern "C" fn(u32) -> Guid,
+    get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -213,8 +213,8 @@ impl Api {
     /// `SDL3.dll` from `LARP_SDL_PATH`'s folder or the executable's, and its
     /// path.
     fn load() -> Result<(Api, PathBuf), String> {
-        let folder = match std::env::var_os("LARP_SDL_PATH").filter(|p| !p.is_empty()) {
-            Some(folder) => PathBuf::from(folder),
+        let folder = match larp_core::config::env_path("LARP_SDL_PATH") {
+            Some(folder) => folder,
             None => std::env::current_exe()
                 .map_err(|e| format!("no SDL3.dll: the executable's folder is not known ({e})"))?
                 .parent()
@@ -277,7 +277,7 @@ unsafe fn text(s: *const c_char) -> String {
     }
 }
 
-/// SDL_GamepadType from the pinned SDL 3.4 headers. Do not infer a family
+/// SDL_GamepadType from SDL 3.4 headers. Do not infer a family
 /// from a device name, or classify unrelated/unknown types as Nintendo.
 fn input_kind(gamepad_type: c_int) -> LastInput {
     const NINTENDO_SWITCH_PRO: c_int = 7;
@@ -1350,55 +1350,6 @@ mod tests {
         assert_attempts(&[]);
     }
 
-    #[test]
-    fn nintendo_prompts_accept_switch_pro_and_paired_joycons_only() {
-        for kind in [7, 10] {
-            assert_eq!(input_kind(kind), LastInput::NintendoPad);
-        }
-        // Individual Joy-Cons (8/9) and GameCube (11) have different layouts.
-        for kind in [-1, 0, 1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 255, c_int::MAX] {
-            assert_eq!(input_kind(kind), LastInput::Pad, "SDL type {kind}");
-        }
-    }
-
-    #[test]
-    fn nintendo_identity_travels_with_each_slot_and_does_not_survive_replacement() {
-        unsafe extern "C" fn south(_: Gamepad, button: c_int) -> bool { button == 0 }
-        let api = Api { get_gamepad_button: south, ..fake_api() };
-        let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
-        let mut thread = Thread {
-            api, shared: &shared, effects: None, pads: [const { None }; PADS],
-            changes: [0; PADS], refused: Vec::new(), rumble_refused: false,
-        };
-        let connect = |ids: &[u32]| CONNECTED.with_borrow_mut(|connected| *connected = ids.to_vec());
-        connect(&[20, 21]); // fake SDL identifies 20 as Switch Pro, 21 as Xbox
-        thread.tick();
-        let first = *lock(&shared.pads);
-        assert_eq!(first[0].unwrap().input, LastInput::NintendoPad);
-        assert_eq!(first[1].unwrap().input, LastInput::Pad);
-        assert_eq!(first[0].unwrap().state.buttons, A, "south remains title A on Nintendo");
-        assert_eq!(first[1].unwrap().state.buttons, A);
-        connect(&[21]);
-        thread.tick();
-        assert!(lock(&shared.pads)[0].is_none());
-        assert_eq!(lock(&shared.pads)[1].unwrap().input, LastInput::Pad);
-        connect(&[23, 21]); // a combined Joy-Con pair reuses the Pro's slot
-        thread.tick();
-        let paired = *lock(&shared.pads);
-        assert_eq!(paired[0].unwrap().input, LastInput::NintendoPad);
-        assert_eq!(paired[0].unwrap().state.buttons, A, "paired Joy-Con south stays title A");
-        assert_eq!(paired[1].unwrap().input, LastInput::Pad);
-        connect(&[21]);
-        thread.tick();
-        assert!(lock(&shared.pads)[0].is_none());
-        connect(&[22]); // a non-Nintendo pad reuses the Joy-Con pair's slot
-        thread.tick();
-        assert_eq!(lock(&shared.pads)[0].unwrap().input, LastInput::Pad);
-        assert!(lock(&shared.pads)[1].is_none());
-        thread.stop();
-        connect(&[]);
-        OUTPUT.with_borrow_mut(Vec::clear);
-    }
 
     #[test]
     fn trigger_capability_and_motor_output_follow_hotplug_and_shutdown() {
@@ -1570,5 +1521,88 @@ mod tests {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
         assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+    }
+
+    #[test]
+    fn nintendo_prompts_accept_switch_pro_and_paired_joycons_only() {
+        for kind in [7, 10] {
+            assert_eq!(input_kind(kind), LastInput::NintendoPad);
+        }
+        // Individual Joy-Cons (8/9) and GameCube (11) have different layouts.
+        for kind in [-1, 0, 1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 255, c_int::MAX] {
+            assert_eq!(input_kind(kind), LastInput::Pad, "SDL type {kind}");
+        }
+    }
+
+
+    #[test]
+    fn nintendo_identity_follows_hotplug_state_changes_and_slot_reuse() {
+        use std::cell::{Cell, RefCell};
+        thread_local! {
+            static CONNECTED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+            static LEFT_X: Cell<i16> = const { Cell::new(0) };
+        }
+        unsafe extern "C" fn gamepads(count: *mut c_int) -> *mut u32 {
+            CONNECTED.with_borrow_mut(|ids| {
+                // SAFETY: the wrapper passes valid space for the count.
+                unsafe { *count = ids.len() as c_int };
+                ids.as_mut_ptr()
+            })
+        }
+        unsafe extern "C" fn open(id: u32) -> Gamepad {
+            // Fake handles are IDs; no stub dereferences them.
+            std::ptr::without_provenance_mut(id as usize)
+        }
+        unsafe extern "C" fn connected(pad: Gamepad) -> bool {
+            CONNECTED.with_borrow(|ids| ids.contains(&(pad.addr() as u32)))
+        }
+        unsafe extern "C" fn gamepad_type(pad: Gamepad) -> c_int {
+            match pad.addr() { 20 => 7, 23 => 10, 21 => 3, _ => 0 }
+        }
+        unsafe extern "C" fn button(_: Gamepad, button: c_int) -> bool { button == 0 }
+        unsafe extern "C" fn axis(_: Gamepad, axis: c_int) -> i16 {
+            if axis == 0 { LEFT_X.get() } else { 0 }
+        }
+        let api = Api {
+            get_gamepads: gamepads, open_gamepad: open,
+            gamepad_connected: connected, get_gamepad_type: gamepad_type,
+            get_gamepad_button: button, get_gamepad_axis: axis,
+            ..fake_api()
+        };
+        let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
+        let mut thread = Thread {
+            api, shared: &shared, effects: None, pads: [const { None }; PADS], changes: [0; PADS],
+            refused: Vec::new(), rumble_refused: false,
+        };
+        let connect = |ids: &[u32]| CONNECTED.with_borrow_mut(|v| *v = ids.to_vec());
+        connect(&[20, 21]); // Switch Pro alongside Xbox
+        thread.tick();
+        let first = *lock(&shared.pads);
+        assert_eq!(first[0].unwrap().input, LastInput::NintendoPad);
+        assert_eq!(first[1].unwrap().input, LastInput::Pad);
+        assert_eq!(first[0].unwrap().state.buttons, A, "south keeps its positional binding");
+        connect(&[21]);
+        thread.tick();
+        assert!(lock(&shared.pads)[0].is_none());
+        connect(&[23, 21]); // combined Joy-Con pair reuses the vacant slot
+        thread.tick();
+        let paired = *lock(&shared.pads);
+        assert_eq!(paired[0].unwrap().input, LastInput::NintendoPad);
+        assert_eq!(paired[0].unwrap().state.buttons, A);
+        assert_eq!(paired[1].unwrap().input, LastInput::Pad);
+        LEFT_X.set(16_000);
+        thread.tick(); // a changed state keeps the identity in the next snapshot
+        let moved = lock(&shared.pads)[0].unwrap();
+        assert!(moved.state.left_x > 0.4);
+        assert_eq!(moved.input, LastInput::NintendoPad);
+        assert!(moved.changes > paired[0].unwrap().changes);
+        connect(&[21]);
+        thread.tick();
+        assert!(lock(&shared.pads)[0].is_none());
+        connect(&[22]); // unknown replacement must not inherit Nintendo prompts
+        thread.tick();
+        assert_eq!(lock(&shared.pads)[0].unwrap().input, LastInput::Pad);
+        assert!(lock(&shared.pads)[1].is_none());
+        thread.stop();
     }
 }

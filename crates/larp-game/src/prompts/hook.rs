@@ -140,9 +140,7 @@ fn log_choice(style: Option<Style>) {
     }
     match style {
         None => tracing::info!("prompts: the title loads the icon movie with its Xbox pictures"),
-        Some(Style::KeyCaps) => {
-            tracing::info!("prompts: the title loads the icon movie with key caps")
-        }
+        Some(Style::KeyCaps) => tracing::info!("prompts: the title loads the icon movie with key caps"),
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
         }
@@ -307,13 +305,17 @@ struct InMemory<'a> {
 
 impl<'a> InMemory<'a> {
     /// `None` when the text names no movie, or one shorter than a movie's
-    /// header or larger than this module copies.
+    /// header or larger than this module copies, or one whose span starts
+    /// near the top of the address space and would wrap past its end.
     fn parse(text: &'a str) -> Option<Self> {
         let (fields, tag) = text.strip_prefix("memory:$")?.split_once(':')?;
         let mut fields = fields.split(',');
         let address = usize::from_str_radix(fields.next()?, 16).ok()?;
         let len: usize = fields.next()?.parse().ok()?;
-        (address != 0 && (gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&len)).then_some(Self {
+        // The span is read as `address..address + len`, so one that wraps
+        // names bytes past the end of the address space.
+        let span_fits = address != 0 && address.checked_add(len).is_some();
+        (span_fits && (gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&len)).then_some(Self {
             address,
             len,
             tag,
@@ -761,13 +763,7 @@ unsafe fn holds_object(out: *const u32) -> bool {
 /// an icon class of the title's is looked up as the look picked now
 /// ([`redirected`]); the title's own name when that lookup does not answer
 /// with a class ([`holds_object`]), as for a movie we did not serve.
-unsafe extern "system" fn class_lookup(
-    vm: usize,
-    domain: usize,
-    out: *mut u32,
-    name: *const u8,
-    len: u32,
-) {
+unsafe extern "system" fn class_lookup(vm: usize, domain: usize, out: *mut u32, name: *const u8, len: u32) {
     // SAFETY: the function as it was, same signature.
     let original: ClassLookup = unsafe { std::mem::transmute(CLASS_LOOKUP.load(Ordering::Acquire)) };
     let asked = (!out.is_null() && !name.is_null() && len > 0 && len <= 256)
@@ -797,9 +793,10 @@ mod tests {
     use super::super::playstation::tests::title_like;
     use super::super::{ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Style, icon_class};
     use super::{
-        CHOICE, CLASS_LOOKUP, Choice, EXPORTED, InMemory, LARGEST_MOVIE_BYTES, Location, Request,
-        TEXT_BUFFER_BYTES, TITLE, Title, UiString, UiText, VALUE_OBJECT, VALUE_OBJECT_OFFSET_WORDS,
-        address_text, class_lookup, holds_object, movie_address, redirected,
+        CLASS_LOOKUP, EXPORTED, VALUE_OBJECT, VALUE_OBJECT_OFFSET_WORDS, class_lookup, holds_object,
+        redirected,
+        CHOICE, Choice, InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES,
+        TITLE, Title, UiString, UiText, address_text, movie_address,
     };
 
     /// A UI runtime string block: twelve bytes of header, then the text and
@@ -845,6 +842,21 @@ mod tests {
         let too_large = format!("memory:$00000000DEADBEEF,{},0:tag", LARGEST_MOVIE_BYTES + 1);
         assert_eq!(InMemory::parse(&too_large), None);
         assert!(InMemory::parse("memory:$00000000DEADBEEF,8,0:tag").is_some());
+    }
+
+    #[test]
+    fn an_address_whose_span_wraps_is_not_in_memory() {
+        // The span `address..address + len` is read, so one that wraps past
+        // the end of the address space names bytes that do not exist.
+        for text in [
+            "memory:$FFFFFFFFFFFFFFF0,300,0:tag",
+            "memory:$FFFFFFFFFFFFFFFF,8,0:tag",
+            "memory:$FFFFFFFFFFFFFFF8,8,0:tag",
+        ] {
+            assert_eq!(InMemory::parse(text), None, "{text}");
+        }
+        // The address whose span ends on the last byte is still accepted.
+        assert!(InMemory::parse("memory:$FFFFFFFFFFFFFFF7,8,0:tag").is_some());
     }
 
     #[test]
@@ -1155,13 +1167,7 @@ mod tests {
     /// Stands in for the title's lookup: the title's own names are found;
     /// a name of ours gets [`ALTERNATE_ANSWER`] (0 found, 1 a null object,
     /// 2 a value of another kind).
-    unsafe extern "system" fn stand_in(
-        _vm: usize,
-        _domain: usize,
-        out: *mut u32,
-        name: *const u8,
-        len: u32,
-    ) {
+    unsafe extern "system" fn stand_in(_vm: usize, _domain: usize, out: *mut u32, name: *const u8, len: u32) {
         // SAFETY: the name the hook passes, `len` bytes long.
         let name = unsafe { std::slice::from_raw_parts(name, len as usize) }.to_vec();
         let ours = LOOK_MARKERS.contains(&&*name);
@@ -1195,11 +1201,7 @@ mod tests {
             }
             usize::from_le_bytes(pointer)
         };
-        for (answer, expected, calls) in [
-            (0, OUR_CLASS, 1),
-            (1, TITLES_CLASS, 2),
-            (2, TITLES_CLASS, 2),
-        ] {
+        for (answer, expected, calls) in [(0, OUR_CLASS, 1), (1, TITLES_CLASS, 2), (2, TITLES_CLASS, 2)] {
             ALTERNATE_ANSWER.store(answer, Ordering::Relaxed);
             ASKED.lock().unwrap().clear();
             let mut out = [0u32; 8];

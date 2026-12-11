@@ -1,4 +1,4 @@
-//! Switch Pro labels for the title's positional Xbox controls. Only the
+//! Switch Pro and paired Joy-Con labels for the title's positional Xbox controls. Only the
 //! pictures change: SDL keeps supplying the same south/east/west/north input.
 
 use larp_core::pad::PadControl;

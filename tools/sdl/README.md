@@ -21,13 +21,22 @@ MSVC C++ headers/libraries). The tool doesn't install system compilers or a
 GameInput runtime. Always use a fresh work/output folder; downloads are verified
 against embedded SHA-256 hashes before extraction.
 
+Cargo never downloads SDL or GameInput. For an offline SDL build, preseed a
+fresh `--work` directory with `sdl-source.tar.gz` and `gameinput.nupkg` from the
+pinned URLs and SHA-256 values in `ASSETS` in `build-sdl.py`, then pass
+`--offline`. Both archives are verified before extraction; verified cached
+archives are also reused during an online build. A missing offline archive or
+unavailable download fails with the exact archive path, URL, checksum and
+recovery instructions. A bad checksum fails without trying another runtime or
+system SDL. Failed downloads leave no cache entry.
+
 Windows:
 
 ```powershell
 python tools/sdl/build-sdl.py --work C:/build/sdl-gameinput --output C:/build/sdl-runtime
 ```
 
-This Mac's existing toolchain:
+macOS/Linux with an existing cargo-xwin SDK:
 
 ```sh
 python3 tools/sdl/build-sdl.py \
@@ -72,8 +81,7 @@ verified notice is present.
 The NuGet package's separate `LICENSE.txt` contains Microsoft GameInput
 redistributable terms, rather than the header's MIT notice, and is not substituted
 for it. The builder does not extract or distribute the GameInput runtime or
-MSI. This notice-validation change does not require recompiling an existing SDL
-DLL whose full header notice already passes verification.
+MSI.
 
 Build output is not evidence of physical input/rumble correctness: run the
 controller probe on native Windows and test both GameInput and WGI, followed by

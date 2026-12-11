@@ -1,10 +1,13 @@
 """Check runtime metadata and preserve the complete pinned GameInput MIT notice."""
 import hashlib
+import io
 import importlib.util
 import json
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
+import urllib.error
 from pathlib import Path
 
 
@@ -149,6 +152,50 @@ class Packaging(unittest.TestCase):
         runtime.copy_runtime(self.src, self.dest)
         self.assertEqual((self.dest / 'GameInput-header-LICENSE.txt').read_bytes(),
                          GAMEINPUT_NOTICE)
+
+
+class AssetCache(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name)
+        self.data = b'pinned source fixture'
+        self.digest = hashlib.sha256(self.data).hexdigest()
+
+    def test_verified_cache_never_uses_the_network(self):
+        (self.work / 'source.tar.gz').write_bytes(self.data)
+        with patch.object(builder.urllib.request, 'urlopen', side_effect=AssertionError('network')):
+            for offline in (False, True):
+                self.assertEqual(builder.asset(self.work, 'source.tar.gz', 'https://example.invalid/source', self.digest, offline), self.work / 'source.tar.gz')
+
+    def test_offline_missing_cache_is_actionable_and_never_downloads(self):
+        with patch.object(builder.urllib.request, 'urlopen', side_effect=AssertionError('network')):
+            with self.assertRaisesRegex(RuntimeError, 'preseed.*source.tar.gz'):
+                builder.asset(self.work, 'source.tar.gz', 'https://example.invalid/source', self.digest, True)
+
+    def test_download_failure_leaves_no_cache_and_explains_recovery(self):
+        with patch.object(builder.urllib.request, 'urlopen', side_effect=urllib.error.URLError('unavailable')):
+            with self.assertRaisesRegex(RuntimeError, 'preseed.*source.tar.gz'):
+                builder.asset(self.work, 'source.tar.gz', 'https://example.invalid/source', self.digest, False)
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_successful_download_is_verified_before_it_enters_cache(self):
+        with patch.object(builder.urllib.request, 'urlopen', return_value=io.BytesIO(self.data)):
+            result = builder.asset(self.work, 'source.tar.gz', 'https://example.invalid/source', self.digest, False)
+        self.assertEqual(result.read_bytes(), self.data)
+        self.assertEqual(list(self.work.iterdir()), [result])
+
+    def test_bad_download_leaves_no_cache_or_partial_file(self):
+        with patch.object(builder.urllib.request, 'urlopen', return_value=io.BytesIO(b'wrong')):
+            with self.assertRaisesRegex(RuntimeError, 'Checksum mismatch'):
+                builder.asset(self.work, 'source.tar.gz', 'https://example.invalid/source', self.digest, False)
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_bad_cache_is_rejected_without_network_fallback(self):
+        (self.work / 'source.tar.gz').write_bytes(b'wrong')
+        with patch.object(builder.urllib.request, 'urlopen', side_effect=AssertionError('network')):
+            with self.assertRaisesRegex(RuntimeError, 'Checksum mismatch'):
+                builder.asset(self.work, 'source.tar.gz', 'https://example.invalid/source', self.digest, False)
 
 
 if __name__ == '__main__':
