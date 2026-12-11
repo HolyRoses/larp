@@ -88,6 +88,7 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
+    larp_hle::modules::xstore::configure_ownership(&larp_hle::runtime::title());
     // The command line's console, else the one chosen in the settings menu
     // (kept beside the settings file), else Series X.
     let chosen = larp_hle::settings::chosen_console(&larp_hle::runtime::title().settings_file());
@@ -279,6 +280,7 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
+    crate::offline_store::install(&hash, image.base())?;
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
@@ -971,7 +973,8 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
+        ("owned_addon", "LARP_OWNED", |v| (v == "1").then_some("9PN4LLBR8RCH")),
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),

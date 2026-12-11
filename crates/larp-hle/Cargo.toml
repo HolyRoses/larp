@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+serde_json = "=1.0.154"
 larp-core.workspace = true
 larp-gpu.workspace = true
 larp-loader.workspace = true
