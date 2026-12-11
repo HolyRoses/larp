@@ -34,10 +34,12 @@ mod sdl;
 mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
+mod xbox_triggers;
 
-/// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
+/// Whether a PlayStation pad selected native HID at startup. Prompts and
+/// the input reader share this snapshot rather than making different choices.
 pub fn playstation_pad_present() -> bool {
-    playstation::present()
+    matches!(*STARTUP_ROUTE, StartupRoute::NativePlayStation)
 }
 
 /// Whether PlayStation capacitive touchpad world-map navigation should keep
@@ -59,11 +61,14 @@ pub fn stop_playstation_rumble() -> bool {
     }
 }
 
-/// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
-/// any of the four slots right now. Asked once at start for the prompt style:
-/// an empty slot can take up to ~67 ms to answer.
-#[cfg(windows)]
+/// Whether the shared startup snapshot selected an Xbox/XInput pad.
 pub fn xinput_pad_present() -> bool {
+    matches!(*STARTUP_ROUTE, StartupRoute::Sdl(sdl::Backend::GameInputFirst))
+}
+
+/// An empty XInput slot can take up to ~67 ms to answer. Scan only at startup.
+#[cfg(windows)]
+fn scan_xinput_pad_present() -> bool {
     use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
     (0..4u32).any(|slot| {
         let mut state = XINPUT_STATE::default();
@@ -73,7 +78,7 @@ pub fn xinput_pad_present() -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn xinput_pad_present() -> bool {
+fn scan_xinput_pad_present() -> bool {
     false
 }
 
@@ -132,12 +137,18 @@ pub fn set_dualsense_trigger_intensity(spec: &str) {
     playstation::set_live_trigger_intensity(spec);
 }
 
-/// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
-/// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
+/// The SDL thread applies the new setting to both trigger motors on its next tick.
+pub(crate) fn set_xbox_trigger_effects(enabled: bool) {
+    lock(&xbox_triggers::EFFECTS).set_enabled(enabled);
+    tracing::info!(enabled, "Xbox Impulse Triggers: menu setting changed");
+}
+
+/// Releases adaptive triggers, stops pad rumble and USB PadHaptics streaming.
 /// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
 pub fn shutdown() {
     #[cfg(windows)]
     {
+        sdl::shutdown();
         haptics::stop();
         playstation::stop_rumble();
         host::stop_xinput_rumble();
@@ -257,10 +268,12 @@ impl PadState {
 pub enum LastInput {
     /// A key, a mouse button or a mouse movement.
     KeyboardMouse,
-    /// A host pad read through XInput or SDL, which do not say what it is.
+    /// A host pad read through XInput or an unclassified SDL pad.
     Pad,
     /// A DualSense or DualShock 4 read over native HID.
     PlayStationPad,
+    /// A Switch Pro or paired Joy-Con identified by SDL.
+    NintendoPad,
 }
 
 /// [`LastInput`] as a number; 0 until anything is used.
@@ -272,6 +285,7 @@ impl LastInput {
             Self::KeyboardMouse => 1,
             Self::Pad => 2,
             Self::PlayStationPad => 3,
+            Self::NintendoPad => 4,
         }
     }
 
@@ -280,6 +294,7 @@ impl LastInput {
             1 => Some(Self::KeyboardMouse),
             2 => Some(Self::Pad),
             3 => Some(Self::PlayStationPad),
+            4 => Some(Self::NintendoPad),
             _ => None,
         }
     }
@@ -297,7 +312,7 @@ pub fn last_input() -> Option<LastInput> {
 #[cfg(test)]
 #[test]
 fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
-    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad] {
+    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad, LastInput::NintendoPad] {
         assert_eq!(LastInput::from_code(input.code()), Some(input));
     }
     assert_eq!(LastInput::from_code(0), None);
@@ -312,10 +327,14 @@ struct PadActivity([AtomicU64; PADS]);
 impl PadActivity {
     const fn new() -> Self { Self([const { AtomicU64::new(0) }; PADS]) }
 
-    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
-        if pad.pressed() {
-            self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+    /// True at the start of a physical input burst, once per slot until its priority expires.
+    fn observe(&self, slot: usize, pad: &PadState, now: u64) -> bool {
+        if !pad.pressed() {
+            return false;
         }
+        // A late sample must not shorten the slot's active window.
+        let previous = self.0[slot].fetch_max(now.saturating_add(300_000), Ordering::Relaxed);
+        previous <= now
     }
 
     fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
@@ -332,8 +351,30 @@ impl PadActivity {
 
 static ACTIVITY: PadActivity = PadActivity::new();
 
+/// Both native HID and packet-based backends reach this before any keyboard mapping.
+fn observe_host_pad(slot: usize, pad: &PadState) {
+    if ACTIVITY.observe(slot, pad, now()) {
+        #[cfg(windows)]
+        mouse::on_controller_gesture();
+    }
+}
+
 fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+}
+
+#[cfg(test)]
+#[test]
+fn a_late_pad_sample_cannot_shorten_an_active_burst() {
+    use mouse::ControlsMode::Auto;
+    let activity = PadActivity::new();
+    let pressed = PadState { buttons: A, ..Default::default() };
+
+    assert!(activity.observe(0, &pressed, 200_000));
+    assert!(!activity.observe(0, &pressed, 100_000));
+    assert!(!activity.maps_keys(Auto, true, 499_999));
+    assert!(activity.maps_keys(Auto, true, 500_000));
+    assert!(activity.observe(0, &pressed, 500_000));
 }
 
 #[cfg(test)]
@@ -342,13 +383,13 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     use mouse::ControlsMode::{Auto, Mnk, Pad};
     let activity = PadActivity::new();
     let pressed = PadState { buttons: A, ..Default::default() };
-    activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10);
+    assert!(!activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10));
     assert!(activity.maps_keys(Auto, false, 10));
-    activity.observe(0, &pressed, 100);
+    assert!(activity.observe(0, &pressed, 100));
     assert!(!activity.maps_keys(Auto, true, 101));
     assert!(activity.maps_keys(Mnk, true, 101));
     // Polling a held, unchanged packet renews its priority.
-    activity.observe(0, &pressed, 290_100);
+    assert!(!activity.observe(0, &pressed, 290_100));
     activity.observe(1, &pressed, 300_000);
     activity.gone(0);
     assert!(!activity.maps_keys(Auto, true, 599_999));
@@ -383,6 +424,11 @@ impl Packets {
     /// A read of `slot`: its packet number (a count of the host state's
     /// changes), what is down (in [`Packets::down`]'s layout), its state.
     fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
+        self.read_as(slot, packet, down, pad, LastInput::Pad);
+    }
+
+    /// Keep SDL's controller family with the input snapshot that caused it.
+    fn read_as(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState, input: LastInput) {
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
@@ -402,9 +448,10 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        ACTIVITY.observe(slot, pad, now());
+        observe_host_pad(slot, pad);
         if pad.pressed() {
-            note_input(LastInput::Pad);
+            note_input(input);
+            mouse::note_pad_activity();
         }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
@@ -758,12 +805,13 @@ pub struct Device {
     hub: *const Hub,
     index: usize,
     info: DeviceInfo,
+    trigger_info: DeviceInfo,
 }
 
 /// What a device says about itself. The title reads `id` (+0x20); the rest
 /// follows the public layout and is zero where we have nothing to say.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 #[allow(dead_code)] // read by title code
 struct DeviceInfo {
     size: u32,
@@ -795,7 +843,7 @@ fn kind(index: usize) -> u32 {
 }
 
 impl Device {
-    fn new(index: usize) -> Device {
+    fn new(index: usize, native_dualsense_triggers: bool) -> Device {
         let mut id = [0; 32];
         id[..4].copy_from_slice(b"larp");
         id[31] = index as u8 + 1;
@@ -804,11 +852,12 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency, plus trigger motors when DualSense
-            // adaptive triggers are not explicitly disabled (allows late-connected
-            // PlayStation pads to receive trigger rumble fallback too).
             rumble_motors: if index < PADS {
-                if playstation::hooks_enabled() { 0xF } else { 0x3 }
+                if native_dualsense_triggers {
+                    0xF
+                } else {
+                    0x3
+                }
             } else {
                 0
             },
@@ -819,6 +868,19 @@ impl Device {
             hub: std::ptr::null(),
             index,
             info,
+            trigger_info: DeviceInfo {
+                rumble_motors: 0xF,
+                ..info
+            },
+        }
+    }
+
+    fn info_for_trigger_slot(&self, slot: Option<usize>) -> &DeviceInfo {
+        // A fresh query selects the current immutable snapshot. Previously returned pointers stay valid.
+        if self.index < PADS && slot == Some(self.index) {
+            &self.trigger_info
+        } else {
+            &self.info
         }
     }
 
@@ -941,6 +1003,7 @@ struct State {
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
+    uses_sdl: bool,
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
@@ -973,13 +1036,15 @@ fn now() -> u64 {
 }
 
 impl Hub {
-    fn new(source: Box<dyn Source>) -> &'static Hub {
+    fn new(source: Box<dyn Source>, uses_sdl: bool) -> &'static Hub {
+        let native_dualsense_triggers = !uses_sdl && playstation::hooks_enabled();
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
                 hub: std::ptr::null(),
             },
-            devices: std::array::from_fn(Device::new),
+            devices: std::array::from_fn(|index| Device::new(index, native_dualsense_triggers)),
+            uses_sdl,
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
             source: Mutex::new(source),
@@ -1004,8 +1069,8 @@ impl Hub {
     }
 
     /// A hub over the host's input, polled from now on.
-    fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source);
+    fn start(source: Box<dyn Source>, uses_sdl: bool) -> &'static Hub {
+        let hub = Hub::new(source, uses_sdl);
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
@@ -1122,6 +1187,8 @@ impl State {
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
+        } else if !keys.is_empty() {
+            mouse::note_kbm_activity();
         }
         if !keys.is_empty() {
             note_input(LastInput::KeyboardMouse);
@@ -1199,18 +1266,57 @@ impl State {
     }
 }
 
-/// The host's input: pads from SDL when it starts, else from XInput and,
-/// unless `LARP_DUALSENSE=0`, PlayStation pads over HID; the keyboard either
-/// way.
-fn host() -> Box<dyn Source> {
-    match sdl::start() {
-        Ok(sdl) => sdl,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupRoute {
+    NativePlayStation,
+    Sdl(sdl::Backend),
+}
+
+fn startup_route(playstation: bool, xinput: bool) -> StartupRoute {
+    if playstation {
+        StartupRoute::NativePlayStation
+    } else if xinput {
+        StartupRoute::Sdl(sdl::Backend::GameInputFirst)
+    } else {
+        StartupRoute::Sdl(sdl::Backend::Default)
+    }
+}
+
+static STARTUP_ROUTE: LazyLock<StartupRoute> = LazyLock::new(|| {
+    let playstation = playstation::present();
+    let xinput = (!playstation).then(scan_xinput_pad_present);
+    let route = startup_route(playstation, xinput.unwrap_or(false));
+    tracing::info!(playstation_responding = playstation, ?xinput, ?route,
+        "host pads: startup controller detection");
+    route
+});
+
+/// Prefer native PlayStation HID, GameInput then WGI for Xbox/XInput, and
+/// normal SDL selection for other pads. The choice is fixed for this session.
+fn host() -> (Box<dyn Source>, bool) {
+    let route = *STARTUP_ROUTE;
+    tracing::info!(?route, "host pads: startup controller route (restart to change controller family)");
+    let StartupRoute::Sdl(backend) = route else {
+        tracing::info!("host pads: native PlayStation HID with XInput; SDL bypassed");
+        return (Box::new(host::Host::default()), false);
+    };
+    match sdl::start(backend) {
+        Ok(sdl) => (sdl, true),
         Err(why) => {
             let hid = playstation::mode() != playstation::Mode::Off;
             tracing::warn!("{}", no_sdl_note(hid, &why));
-            Box::new(host::Host::default())
+            (Box::new(host::Host::default()), false)
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn startup_routing_preserves_native_playstation_and_only_tries_gameinput_for_xinput() {
+    assert_eq!(startup_route(true, false), StartupRoute::NativePlayStation);
+    assert_eq!(startup_route(true, true), StartupRoute::NativePlayStation);
+    assert_eq!(startup_route(false, true), StartupRoute::Sdl(sdl::Backend::GameInputFirst));
+    assert_eq!(startup_route(false, false), StartupRoute::Sdl(sdl::Backend::Default));
 }
 
 /// The log line when SDL does not start, saying which pads larp's own backend
@@ -1227,6 +1333,28 @@ fn no_sdl_note(hid: bool, why: &str) -> String {
 
 #[cfg(test)]
 #[test]
+fn sleeping_or_inaccessible_playstation_entries_do_not_override_a_live_xinput_pad() {
+    let stale_bt: Vec<u16> = "hid#vid&0002054c_pid&0ce6#paired".encode_utf16().collect();
+    let usb: Vec<u16> = "hid#vid_054c&pid_0ce6#usb".encode_utf16().collect();
+    let unrelated: Vec<u16> = "hid#vid_045e&pid_0b12#xbox".encode_utf16().collect();
+    let paths = [unrelated.as_slice(), stale_bt.as_slice(), usb.as_slice()];
+    let mut attempted = Vec::new();
+    let responding = playstation::any_responding_playstation(paths, |path, _| {
+        attempted.push(path.to_vec());
+        false // stale path, failed open, or no calibration response
+    });
+    assert_eq!(attempted, [stale_bt.clone(), usb.clone()]);
+    assert_eq!(startup_route(responding, true), StartupRoute::Sdl(sdl::Backend::GameInputFirst));
+    assert_eq!(startup_route(responding, false), StartupRoute::Sdl(sdl::Backend::Default));
+
+    let responding = playstation::any_responding_playstation(paths, |path, _| path == usb);
+    assert_eq!(startup_route(responding, true), StartupRoute::NativePlayStation);
+    let responding = playstation::any_responding_playstation(paths, |path, _| path == stale_bt);
+    assert_eq!(startup_route(responding, false), StartupRoute::NativePlayStation);
+}
+
+#[cfg(test)]
+#[test]
 fn no_sdl_note_names_the_hid_pads_only_when_they_are_read() {
     let on = no_sdl_note(true, "SDL3.dll not loaded from X");
     assert_eq!(
@@ -1239,7 +1367,10 @@ fn no_sdl_note_names_the_hid_pads_only_when_they_are_read() {
     assert!(off.ends_with(": SDL3.dll not loaded from X"));
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| {
+    let (source, uses_sdl) = host();
+    Hub::start(script::wrap(source), uses_sdl)
+});
 
 type This = *const Object;
 type Out = *mut *const c_void;
@@ -1640,7 +1771,21 @@ static INPUT: Table<22> = Table([
 
 extern "system" fn device_info(this: *const Device) -> *const DeviceInfo {
     // SAFETY: one of our devices.
-    unsafe { &(*this).info }
+    let device = unsafe { &*this };
+    if device.index >= PADS || !device.hub().uses_sdl || !xbox_triggers::hook_ready() {
+        return &device.info;
+    }
+    let mut effects = lock(&xbox_triggers::EFFECTS);
+    let info = device.info_for_trigger_slot(effects.slot());
+    if xbox_triggers::log_enabled() && let Some(topology) = effects.first_info_query(device.index) {
+        tracing::info!(
+            topology,
+            slot = device.index,
+            rumble_motors = format_args!("{:#x}", info.rumble_motors),
+            "Xbox Impulse Triggers: GetDeviceInfo queried"
+        );
+    }
+    info
 }
 extern "system" fn device_status(this: *const Device) -> u32 {
     // SAFETY: one of our devices.
@@ -1651,9 +1796,8 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+// The title sends DualSense fallback levels in slot 0x50. Xbox Impulse
+// Triggers use the effects captured by the title's pad apply hook.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1916,8 +2060,25 @@ mod host {
         }
     }
 
+    fn xinput_state(slot: usize, packets: &mut Packets) -> Option<XINPUT_STATE> {
+        if CONNECTED[slot].load(Ordering::Relaxed) {
+            let mut state = XINPUT_STATE::default();
+            let asked = Instant::now();
+            // SAFETY: room for the state.
+            let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
+            stats::get_state(asked.elapsed(), !failed);
+            if !failed {
+                return Some(state);
+            }
+            CONNECTED[slot].store(false, Ordering::Relaxed);
+            packets.gone(slot);
+        }
+        None
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
+        xinput: [Option<XINPUT_STATE>; PADS],
         packets: Packets,
         ps_cache: Vec<(u64, PadState)>,
     }
@@ -1943,34 +2104,29 @@ mod host {
                 } else {
                     super::playstation::pads_into(&mut self.ps_cache);
                 }
+                self.xinput = super::playstation::read_xinput_slots(
+                    |i| xinput_state(i, &mut self.packets),
+                    |i| ps_slot(i, u64::MAX),
+                );
             }
-            if CONNECTED[slot].load(Ordering::Relaxed) {
-                let mut state = XINPUT_STATE::default();
-                let asked = Instant::now();
-                // SAFETY: room for the state.
-                let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
-                stats::get_state(asked.elapsed(), !failed);
-                if !failed {
-                    ps_slot(slot, u64::MAX);
-                    let down = u32::from(state.Gamepad.wButtons)
-                        | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
-                        | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
-                    let pad = convert(&state.Gamepad);
-                    self.packets.read(slot, state.dwPacketNumber, down, &pad);
-                    return Some(pad);
-                }
-                CONNECTED[slot].store(false, Ordering::Relaxed);
-                self.packets.gone(slot);
+            // Publish readings in slot order so automatic button prompts follow
+            // the same input when both kinds of pad are active in one poll.
+            if let Some(state) = &self.xinput[slot] {
+                let down = u32::from(state.Gamepad.wButtons)
+                    | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
+                    | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
+                let pad = convert(&state.Gamepad);
+                self.packets.read(slot, state.dwPacketNumber, down, &pad);
+                return Some(pad);
             }
-            // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
-            let empty_before = (0..slot)
-                .filter(|&i| !CONNECTED[i].load(Ordering::Relaxed))
-                .count();
-            if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
+            if let Some((ps_id, ps_pad)) = super::playstation::hid_for_slot(slot, &self.ps_cache, |i| {
+                PS_SLOT_IDS[i].load(Ordering::Relaxed)
+            }) {
                 ps_slot(slot, ps_id);
-                ACTIVITY.observe(slot, &ps_pad, now());
+                observe_host_pad(slot, &ps_pad);
                 if ps_pad.pressed() {
                     note_input(LastInput::PlayStationPad);
+                    mouse::note_pad_activity();
                 }
                 return Some(ps_pad);
             }
