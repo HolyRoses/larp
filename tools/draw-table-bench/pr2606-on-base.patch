@@ -1,0 +1,56 @@
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -794,0 +795,2 @@
++    viewed: Vec<(u32, ResourceType)>,
++    kinds: Vec<Option<ResourceType>>,
+@@ -800 +802 @@
+-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
++        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, kinds } = self;
+@@ -808,0 +811,2 @@
++        viewed.reuse();
++        kinds.reuse();
+@@ -3711,0 +3716 @@
++                self.scratch.made = made;
+@@ -3724,0 +3730 @@
++                    self.scratch.made = made;
+@@ -5531,0 +5538,2 @@
++        let mut viewed = std::mem::take(&mut self.scratch.viewed);
++        let mut kinds = std::mem::take(&mut self.scratch.kinds);
+@@ -5534 +5542 @@
+-        let lists = (&mut words, &mut starts, &mut selected);
++        let lists = (&mut words, &mut starts, &mut selected, &mut viewed, &mut kinds);
+@@ -5538,0 +5547,2 @@
++        self.scratch.viewed = viewed;
++        self.scratch.kinds = kinds;
+@@ -5569 +5579,4 @@
+-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
++        (words, starts, selected, viewed, kinds): (
++            &mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>,
++            &mut Vec<(u32, ResourceType)>, &mut Vec<Option<ResourceType>>,
++        ),
+@@ -5684 +5697,3 @@
+-            let viewed: Vec<(u32, ResourceType)> = built
++            viewed.clear();
++            if !built.bytes.is_empty() {
++                viewed.extend(built
+@@ -5691,2 +5706,2 @@
+-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
+-                .collect();
++                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))));
++            }
+@@ -5713 +5728,3 @@
+-                let kinds: Vec<Option<ResourceType>> = twins
++                kinds.clear();
++                if !twins.is_empty() {
++                    kinds.extend(twins
+@@ -5715,3 +5732 @@
+-                    .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e)))
+-                    .collect();
+-                if !twins.is_empty() {
++                    .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e))));
+@@ -5720 +5735 @@
+-                for ((k, view, twin), kind) in twins.iter().zip(kinds) {
++                for ((k, view, twin), &kind) in twins.iter().zip(kinds.iter()) {
+@@ -5732 +5747 @@
+-                for (k, kind) in viewed {
++                for &(k, kind) in viewed.iter() {

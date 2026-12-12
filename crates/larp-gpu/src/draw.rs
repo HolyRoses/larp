@@ -8,6 +8,8 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+mod table_work;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -792,12 +794,13 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    tables: table_work::Scratch<View, ResourceType>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, tables } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -806,6 +809,9 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        tables.twins.reuse();
+        tables.viewed.reuse();
+        tables.kinds.reuse();
     }
 }
 
@@ -966,6 +972,9 @@ struct Built {
     /// its next use ([`OWED`]) and what its word is ([`Own`], at
     /// [`OWN_SHIFT`]).
     entries: Vec<u32>,
+    /// Whether each slot is named once. Overlapping layouts need first-entry
+    /// kind lookup; `at` deliberately keeps the last entry for other readers.
+    unique_slots: bool,
     /// How many of `entries` are [`OWED`], and which, a bit by the entry's
     /// slot of the table.
     owed: u32,
@@ -3709,7 +3718,7 @@ impl State {
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
                      no free slot)"
                 );
-                return false;
+                return table_work::failed_bind(&mut self.scratch.made, made);
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
@@ -3722,7 +3731,7 @@ impl State {
                 let writes = writes && t.stores_by_address;
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
-                    return false;
+                    return table_work::failed_bind(&mut self.scratch.made, made);
                 };
                 Some(ready)
             } else {
@@ -5529,13 +5538,18 @@ impl State {
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
+        let mut tables = std::mem::take(&mut self.scratch.tables);
         words.clear();
         starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected);
+        let lists = (&mut words, &mut starts, &mut selected, &mut tables);
         let handle = self.stage_lists(list, t, plan, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
+        // Release views even on failure. Copy-only offsets/kinds are refreshed
+        // by their collectors when used; retaining them owns no resources.
+        tables.finish();
+        self.scratch.tables = tables;
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
@@ -5566,7 +5580,10 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        (words, starts, selected, tables): (
+            &mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>,
+            &mut table_work::Scratch<View, ResourceType>,
+        ),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5578,6 +5595,7 @@ impl State {
             return None;
         };
         let host = heap.host()?;
+        let table_work::Scratch { twins, viewed, kinds } = tables;
         let heap_key = std::ptr::from_ref(heap) as usize;
         let staged_here = crate::descriptor::stage::region_in(&host.heap);
         // Live from here, before any look at a staged view
@@ -5671,25 +5689,14 @@ impl State {
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
-            let twins = if table_plan.half_dwords.is_empty() {
-                Vec::new()
-            } else {
-                half_twins(heap, &self.live, table, &table_plan.half_dwords)
-            };
+            half_twins(heap, &self.live, table, &table_plan.half_dwords, twins);
             let built = self.built_ref(compute, at);
             let len = built.words.len();
-            // The entries named by their bytes' place that the stage reads
-            // and whose word its program takes as a slot alone
-            // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            // Byte-place entries which this stage interprets as view slots.
+            table_work::collect_viewed(
+                &built.entries, &built.at, &built.bytes, &table_plan.slot_bits,
+                table_plan.every_slot, |k| reads.has(k), entry_kind, viewed,
+            );
             let strip_shifts = t.replaced && has_packed_shift(&built.words);
             if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
@@ -5710,14 +5717,11 @@ impl State {
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
                 // slot as in the table's list.
-                let kinds: Vec<Option<ResourceType>> = twins
-                    .iter()
-                    .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e)))
-                    .collect();
+                table_work::collect_kinds(&built.entries, &built.at, built.unique_slots, twins, entry_kind, kinds);
                 if !twins.is_empty() {
                     crate::halves::add(crate::halves::N::Fresh, 1);
                 }
-                for ((k, view, twin), kind) in twins.iter().zip(kinds) {
+                for ((k, view, twin), kind) in twins.iter().zip(kinds.iter().copied()) {
                     let Some(kind) = kind else {
                         continue;
                     };
@@ -5729,7 +5733,7 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for (k, kind) in viewed {
+                for &(k, kind) in viewed.iter() {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
@@ -5929,6 +5933,7 @@ impl State {
                 built.records.clear();
                 built.records.resize(built.entries.len(), None);
             }
+            let mut overlaps = 0;
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
             let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
@@ -5996,10 +6001,17 @@ impl State {
                 };
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
-                built.at[k as usize] = i as u16 + 1;
+                if !from_before {
+                    table_work::index_entry(&mut built.at, &mut overlaps, k, i as u16 + 1);
+                } else {
+                    built.at[k as usize] = i as u16 + 1;
+                }
                 built.records[i] = record;
                 Some(walked(e, &entry))
             })?;
+            if !from_before {
+                built.unique_slots = overlaps == 0;
+            }
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
@@ -7550,12 +7562,11 @@ fn half_twins(
     live: &crate::descriptor::stage::Live,
     table: u64,
     halves: &[u32],
-) -> Vec<(u32, View, View)> {
-    let mut twins = Vec::new();
-    for &dword in halves {
-        let k = dword / 8;
+    out: &mut Vec<(u32, View, View)>,
+) {
+    table_work::collect_twins(halves, out, |k| {
         let handle = table + u64::from(k) * 32;
-        // (An entry past the heap's end has no record: the list names the null slot.)
+        // An entry past the heap's end has no record: its list slot is null.
         let view = if heap.index(handle).is_none() {
             None
         } else if let Some(r) = crate::descriptor::staged_record(handle)
@@ -7565,14 +7576,9 @@ fn half_twins(
         } else {
             crate::descriptor::view(handle)
         };
-        if let Some(twin) = crate::halves::looked(view.as_ref())
-            && let Some(view) = view
-            && !twins.iter().any(|w: &(u32, View, View)| w.0 == k)
-        {
-            twins.push((k, view, twin));
-        }
-    }
-    twins
+        let twin = crate::halves::looked(view.as_ref())?;
+        Some((view?, twin))
+    });
 }
 
 /// The kind a list's entry is made readable as: its class in the table's
@@ -8333,6 +8339,24 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_scratch_recycles_small_vectors_and_releases_oversized_ones() {
+        println!("descriptor type sizes: View={}, ResourceType={}, Option<ResourceType>={}", size_of::<View>(), size_of::<ResourceType>(), size_of::<Option<ResourceType>>());
+        let mut scratch = Scratch::default();
+        scratch.tables.twins.push((0, View::Constant(0, 0), View::Constant(0, 0)));
+        scratch.tables.viewed.push((0, ResourceType::Srv));
+        scratch.tables.kinds.push(Some(ResourceType::Srv));
+        let capacities = (scratch.tables.twins.capacity(), scratch.tables.viewed.capacity(), scratch.tables.kinds.capacity());
+        scratch.clear();
+        assert!(scratch.tables.twins.is_empty() && scratch.tables.viewed.is_empty() && scratch.tables.kinds.is_empty());
+        assert_eq!(capacities, (scratch.tables.twins.capacity(), scratch.tables.viewed.capacity(), scratch.tables.kinds.capacity()));
+        scratch.tables.twins.reserve(crate::host::KEEP_BYTES / size_of::<(u32, View, View)>() + 1);
+        scratch.tables.viewed.reserve(crate::host::KEEP_BYTES / size_of::<(u32, ResourceType)>() + 1);
+        scratch.tables.kinds.reserve(crate::host::KEEP_BYTES / size_of::<Option<ResourceType>>() + 1);
+        scratch.clear();
+        assert_eq!((scratch.tables.twins.capacity(), scratch.tables.viewed.capacity(), scratch.tables.kinds.capacity()), (0, 0, 0));
+    }
 
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).
