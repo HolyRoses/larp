@@ -1,0 +1,16 @@
+{
+  "cpu": "AMD Ryzen 7 5800X (8 cores / 16 logical processors)",
+  "os": "Windows 11 Pro build 26300",
+  "rustc": "1.98.1 (48a229cea 2026-09-01)",
+  "target": "x86_64-pc-windows-msvc",
+  "rustflags": "-C target-cpu=x86-64-v3",
+  "priority": "Normal",
+  "affinity": "logical CPU 2 (mask 4), benchmark process only",
+  "power_plan": "High performance (read, not changed)",
+  "fixture_view_bytes": 128,
+  "fixture_kind_bytes": 2,
+  "fixture_optional_kind_bytes": 2,
+  "base_commit": "054e86347aa50684d03e90627fd8502eb7da1d47",
+  "baseline_draw_source_identical_to_measured_baseline": true,
+  "notes": "Only synthetic benchmark CSV data is included. Results are CPU helper timings, not gameplay FPS."
+}

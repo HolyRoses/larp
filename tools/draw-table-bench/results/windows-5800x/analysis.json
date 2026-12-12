@@ -1,0 +1,488 @@
+{
+  "interpretation": "Positive reduction means faster; negative means regression. These are isolated CPU helpers, not gameplay FPS. Bootstrap intervals describe sampled batches, not all sources of measurement uncertainty.",
+  "cases": {
+    "small-mixed": {
+      "batches_per_mode": 30,
+      "median_ns": {
+        "scratch-only": 33.1112,
+        "combined": 25.51945,
+        "before": 119.68199999999999,
+        "direct-only": 126.59645
+      },
+      "per_run_median_ns": {
+        "timing-a.csv": {
+          "scratch-only": 32.7929,
+          "combined": 25.3296,
+          "before": 119.9313,
+          "direct-only": 126.6448
+        },
+        "timing-b.csv": {
+          "scratch-only": 33.4177,
+          "combined": 25.5966,
+          "before": 119.4707,
+          "direct-only": 126.5633
+        }
+      },
+      "median_paired_time_reduction_percent": 78.64433418043176,
+      "paired_reduction_95pct_bootstrap_interval": [
+        78.55425579770846,
+        78.75643109490386
+      ],
+      "allocation_calls_and_requested_bytes_per_bind": {
+        "scratch-only": [
+          0.0,
+          0.0
+        ],
+        "combined": [
+          0.0,
+          0.0
+        ],
+        "before": [
+          3.0,
+          1096.0
+        ],
+        "direct-only": [
+          3.0,
+          1096.0
+        ]
+      }
+    },
+    "medium-mixed": {
+      "batches_per_mode": 30,
+      "median_ns": {
+        "scratch-only": 328.0132,
+        "combined": 92.7405,
+        "before": 616.5426,
+        "direct-only": 363.5652
+      },
+      "per_run_median_ns": {
+        "timing-a.csv": {
+          "scratch-only": 330.3191,
+          "combined": 92.7083,
+          "before": 616.2627,
+          "direct-only": 363.1567
+        },
+        "timing-b.csv": {
+          "scratch-only": 326.3137,
+          "combined": 92.7727,
+          "before": 622.2128,
+          "direct-only": 364.2433
+        }
+      },
+      "median_paired_time_reduction_percent": 84.99314934440879,
+      "paired_reduction_95pct_bootstrap_interval": [
+        84.8308206292192,
+        85.14580851660642
+      ],
+      "allocation_calls_and_requested_bytes_per_bind": {
+        "scratch-only": [
+          0.0,
+          0.0
+        ],
+        "combined": [
+          0.0,
+          0.0
+        ],
+        "before": [
+          6.0,
+          7514.0
+        ],
+        "direct-only": [
+          6.0,
+          7514.0
+        ]
+      }
+    },
+    "large-sparse": {
+      "batches_per_mode": 30,
+      "median_ns": {
+        "scratch-only": 1114.0846999999999,
+        "combined": 241.941,
+        "before": 1613.1769,
+        "direct-only": 670.60825
+      },
+      "per_run_median_ns": {
+        "timing-a.csv": {
+          "scratch-only": 1114.044,
+          "combined": 241.5125,
+          "before": 1615.1916,
+          "direct-only": 672.5533
+        },
+        "timing-b.csv": {
+          "scratch-only": 1114.1254,
+          "combined": 244.0223,
+          "before": 1605.9396,
+          "direct-only": 662.3345
+        }
+      },
+      "median_paired_time_reduction_percent": 85.02786261693697,
+      "paired_reduction_95pct_bootstrap_interval": [
+        84.83385002695704,
+        85.17154175736016
+      ],
+      "allocation_calls_and_requested_bytes_per_bind": {
+        "scratch-only": [
+          0.0,
+          0.0
+        ],
+        "combined": [
+          0.0,
+          0.0
+        ],
+        "before": [
+          8.0,
+          16112.0
+        ],
+        "direct-only": [
+          8.0,
+          16112.0
+        ]
+      }
+    },
+    "large-every-slot": {
+      "batches_per_mode": 30,
+      "median_ns": {
+        "scratch-only": 3466.77965,
+        "combined": 418.3947,
+        "before": 4098.653,
+        "direct-only": 1033.2977500000002
+      },
+      "per_run_median_ns": {
+        "timing-a.csv": {
+          "scratch-only": 3469.784,
+          "combined": 417.3432,
+          "before": 4111.8832,
+          "direct-only": 1042.9826
+        },
+        "timing-b.csv": {
+          "scratch-only": 3463.063,
+          "combined": 419.0737,
+          "before": 4088.8066,
+          "direct-only": 1020.9647
+        }
+      },
+      "median_paired_time_reduction_percent": 89.7981821116592,
+      "paired_reduction_95pct_bootstrap_interval": [
+        89.743745285726,
+        89.86591670188568
+      ],
+      "allocation_calls_and_requested_bytes_per_bind": {
+        "scratch-only": [
+          0.0,
+          0.0
+        ],
+        "combined": [
+          0.0,
+          0.0
+        ],
+        "before": [
+          11.0,
+          17910.0
+        ],
+        "direct-only": [
+          11.0,
+          17910.0
+        ]
+      }
+    },
+    "byte-views-only": {
+      "batches_per_mode": 30,
+      "median_ns": {
+        "scratch-only": 127.98445000000001,
+        "combined": 127.81745000000001,
+        "before": 287.5603,
+        "direct-only": 323.98675000000003
+      },
+      "per_run_median_ns": {
+        "timing-a.csv": {
+          "scratch-only": 128.2848,
+          "combined": 128.0721,
+          "before": 287.5766,
+          "direct-only": 324.1238
+        },
+        "timing-b.csv": {
+          "scratch-only": 127.7308,
+          "combined": 127.5686,
+          "before": 287.544,
+          "direct-only": 323.5722
+        }
+      },
+      "median_paired_time_reduction_percent": 55.57473382338051,
+      "paired_reduction_95pct_bootstrap_interval": [
+        55.49191019624925,
+        55.63233219838435
+      ],
+      "allocation_calls_and_requested_bytes_per_bind": {
+        "scratch-only": [
+          0.0,
+          0.0
+        ],
+        "combined": [
+          0.0,
+          0.0
+        ],
+        "before": [
+          5.0,
+          992.0
+        ],
+        "direct-only": [
+          5.0,
+          992.0
+        ]
+      }
+    },
+    "duplicate-halves": {
+      "batches_per_mode": 30,
+      "median_ns": {
+        "scratch-only": 235.94619999999998,
+        "combined": 208.7596,
+        "before": 541.30975,
+        "direct-only": 500.54555
+      },
+      "per_run_median_ns": {
+        "timing-a.csv": {
+          "scratch-only": 235.7968,
+          "combined": 208.4944,
+          "before": 541.3702,
+          "direct-only": 500.1266
+        },
+        "timing-b.csv": {
+          "scratch-only": 236.0956,
+          "combined": 209.0248,
+          "before": 541.1668,
+          "direct-only": 502.1146
+        }
+      },
+      "median_paired_time_reduction_percent": 61.447910595122806,
+      "paired_reduction_95pct_bootstrap_interval": [
+        61.3319412377854,
+        61.86666560680723
+      ],
+      "allocation_calls_and_requested_bytes_per_bind": {
+        "scratch-only": [
+          0.0,
+          0.0
+        ],
+        "combined": [
+          0.0,
+          0.0
+        ],
+        "before": [
+          6.0,
+          7516.0
+        ],
+        "direct-only": [
+          6.0,
+          7516.0
+        ]
+      }
+    },
+    "overlapping-layout": {
+      "batches_per_mode": 30,
+      "median_ns": {
+        "scratch-only": 328.38104999999996,
+        "combined": 347.48265,
+        "before": 679.726,
+        "direct-only": 702.93555
+      },
+      "per_run_median_ns": {
+        "timing-a.csv": {
+          "scratch-only": 328.404,
+          "combined": 347.6979,
+          "before": 680.1472,
+          "direct-only": 704.3895
+        },
+        "timing-b.csv": {
+          "scratch-only": 327.8464,
+          "combined": 347.4306,
+          "before": 678.1047,
+          "direct-only": 702.0537
+        }
+      },
+      "median_paired_time_reduction_percent": 48.817556244413986,
+      "paired_reduction_95pct_bootstrap_interval": [
+        48.68863774756858,
+        48.984915316082535
+      ],
+      "allocation_calls_and_requested_bytes_per_bind": {
+        "scratch-only": [
+          0.0,
+          0.0
+        ],
+        "combined": [
+          0.0,
+          0.0
+        ],
+        "before": [
+          8.0,
+          7898.0
+        ],
+        "direct-only": [
+          8.0,
+          7898.0
+        ]
+      }
+    },
+    "empty": {
+      "batches_per_mode": 30,
+      "median_ns": {
+        "scratch-only": 10.61945,
+        "combined": 11.270199999999999,
+        "before": 10.26295,
+        "direct-only": 12.07565
+      },
+      "per_run_median_ns": {
+        "timing-a.csv": {
+          "scratch-only": 10.478,
+          "combined": 11.302,
+          "before": 10.534,
+          "direct-only": 11.9352
+        },
+        "timing-b.csv": {
+          "scratch-only": 10.6289,
+          "combined": 11.2517,
+          "before": 9.6253,
+          "direct-only": 12.0892
+        }
+      },
+      "median_paired_time_reduction_percent": -10.669100611629013,
+      "paired_reduction_95pct_bootstrap_interval": [
+        -15.354302427010103,
+        -7.2824015964105815
+      ],
+      "allocation_calls_and_requested_bytes_per_bind": {
+        "scratch-only": [
+          0.0,
+          0.0
+        ],
+        "combined": [
+          0.0,
+          0.0
+        ],
+        "before": [
+          0.0,
+          0.0
+        ],
+        "direct-only": [
+          0.0,
+          0.0
+        ]
+      }
+    },
+    "small-no-overrides": {
+      "batches_per_mode": 30,
+      "median_ns": {
+        "scratch-only": 10.63265,
+        "combined": 11.27665,
+        "before": 10.14615,
+        "direct-only": 12.0117
+      },
+      "per_run_median_ns": {
+        "timing-a.csv": {
+          "scratch-only": 10.4567,
+          "combined": 11.2989,
+          "before": 10.5368,
+          "direct-only": 11.9263
+        },
+        "timing-b.csv": {
+          "scratch-only": 10.6519,
+          "combined": 11.2574,
+          "before": 9.5949,
+          "direct-only": 12.0919
+        }
+      },
+      "median_paired_time_reduction_percent": -11.262193254822872,
+      "paired_reduction_95pct_bootstrap_interval": [
+        -17.05517595710616,
+        -7.2271523839886775
+      ],
+      "allocation_calls_and_requested_bytes_per_bind": {
+        "scratch-only": [
+          0.0,
+          0.0
+        ],
+        "combined": [
+          0.0,
+          0.0
+        ],
+        "before": [
+          0.0,
+          0.0
+        ],
+        "direct-only": [
+          0.0,
+          0.0
+        ]
+      }
+    },
+    "new-map-16": {
+      "batches_per_mode": 30,
+      "median_ns": {
+        "before": 11.045000000000002,
+        "combined": 10.96275
+      },
+      "per_run_median_ns": {
+        "timing-a.csv": {
+          "before": 11.0515,
+          "combined": 10.9727
+        },
+        "timing-b.csv": {
+          "before": 10.9537,
+          "combined": 10.9492
+        }
+      },
+      "median_paired_time_reduction_percent": 0.9312096068366527,
+      "paired_reduction_95pct_bootstrap_interval": [
+        -0.5328275315479636,
+        1.73644288972028
+      ],
+      "allocation_calls_and_requested_bytes_per_bind": {}
+    },
+    "new-map-128": {
+      "batches_per_mode": 30,
+      "median_ns": {
+        "before": 77.30435,
+        "combined": 79.7585
+      },
+      "per_run_median_ns": {
+        "timing-a.csv": {
+          "before": 77.8056,
+          "combined": 80.2718
+        },
+        "timing-b.csv": {
+          "before": 76.7688,
+          "combined": 79.5192
+        }
+      },
+      "median_paired_time_reduction_percent": -3.12456335160306,
+      "paired_reduction_95pct_bootstrap_interval": [
+        -3.771041942217934,
+        -2.9257314193122497
+      ],
+      "allocation_calls_and_requested_bytes_per_bind": {}
+    },
+    "new-map-1024": {
+      "batches_per_mode": 30,
+      "median_ns": {
+        "before": 609.2071000000001,
+        "combined": 592.85925
+      },
+      "per_run_median_ns": {
+        "timing-a.csv": {
+          "before": 592.5998,
+          "combined": 593.9399
+        },
+        "timing-b.csv": {
+          "before": 625.6708,
+          "combined": 592.7241
+        }
+      },
+      "median_paired_time_reduction_percent": 2.784561205126246,
+      "paired_reduction_95pct_bootstrap_interval": [
+        -0.23019420298454607,
+        5.243438657956478
+      ],
+      "allocation_calls_and_requested_bytes_per_bind": {}
+    }
+  }
+}
