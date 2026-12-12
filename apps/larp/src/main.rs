@@ -16,6 +16,7 @@ mod hud_virtual;
 mod inspect;
 mod mips;
 mod mods;
+mod offline_store;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;

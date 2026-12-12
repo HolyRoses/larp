@@ -18,6 +18,7 @@ mod font;
 pub mod perf;
 mod painted;
 pub mod panels;
+pub mod store;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -144,15 +145,18 @@ impl Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]) the middle of its top ([`show_at_top`]), and a modal above them
+/// ([`show_modal`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Modal = 3,
+    Catalogue = 4,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 5] = [Place::Catalogue, Place::Middle, Place::Corner, Place::Top, Place::Modal];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -173,7 +177,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -215,6 +219,31 @@ pub fn show_painted(painter: Painter) {
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
+}
+
+/// Decorative Store layer. Native card geometry and input remain unchanged.
+pub fn show_catalogue(painter: Painter) {
+    put_content(Place::Catalogue, Content::Painted(painter));
+}
+
+pub fn hide_catalogue() {
+    take_away(Place::Catalogue);
+}
+
+/// Shows a modal text panel above the other panels without replacing them.
+/// The caller owns input capture and must pair this with [`hide_modal`].
+pub fn show_modal(panel: Panel) {
+    put(Place::Modal, panel);
+}
+
+/// Shows a painted modal with the same independent input/lifetime contract.
+pub fn show_modal_painted(painter: Painter) {
+    put_content(Place::Modal, Content::Painted(painter));
+}
+
+/// Hides only the modal panel, preserving settings and progress panels.
+pub fn hide_modal() {
+    take_away(Place::Modal);
 }
 
 /// Shows in the corner, from the next present on, the picture `painter` paints.
@@ -1080,7 +1109,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1144,7 +1173,7 @@ mod copy {
         let can_blend = super::blend::ready(host, format);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
-                Place::Middle => {
+                Place::Middle | Place::Modal | Place::Catalogue => {
                     let s = scale(panel, width, height);
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
@@ -1181,6 +1210,13 @@ mod copy {
                 d.blend = true;
                 return blended(host, list, back, format, width, height, d, place);
             }
+            // This layer surrounds/tints native controls. Copying it without
+            // alpha would obscure those controls; omit decoration on fallback.
+            if place == Place::Catalogue {
+                d.number = number;
+                d.buffer = None;
+                return None;
+            }
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
@@ -1213,7 +1249,7 @@ mod copy {
             return None;
         }
         let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Middle | Place::Modal | Place::Catalogue => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
         };
@@ -1265,6 +1301,36 @@ mod copy {
 #[cfg(test)]
 mod tests {
     use super::{Band, Panel, Row, Span, Tone};
+
+    #[test]
+    fn store_layers_have_independent_storage_and_draw_order() {
+        use super::{Content, PLACES, Place, SLOTS};
+        use std::sync::atomic::Ordering;
+        assert_eq!(PLACES.first(), Some(&Place::Catalogue));
+        assert_eq!(PLACES.last(), Some(&Place::Modal));
+        assert_ne!(Place::Middle as usize, Place::Modal as usize);
+        let modal = Panel { columns: 1, rows: vec![] };
+        // This test owns only the otherwise unused modal slot; other tests may
+        // paint middle/corner panels in parallel, so never mutate those slots.
+        let mut indices: Vec<_> = PLACES.iter().map(|place| *place as usize).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        assert_eq!(indices.len(), SLOTS.len());
+        super::show_modal(modal.clone());
+        assert!(SLOTS[Place::Modal as usize].shown.load(Ordering::Acquire));
+        let content = SLOTS[Place::Modal as usize].panel.lock().unwrap().clone().unwrap().1;
+        assert!(matches!(content, Content::Panel(p) if p == modal));
+        super::show_modal_painted(std::sync::Arc::new(|_, _| Some((1, 1, vec![[1, 2, 3, 255]]))));
+        let content = SLOTS[Place::Modal as usize].panel.lock().unwrap().clone().unwrap().1;
+        assert!(matches!(content, Content::Painted(_)));
+        super::show_catalogue(std::sync::Arc::new(|_, _| Some((1, 1, vec![[1, 2, 3, 22]]))));
+        assert!(SLOTS[Place::Catalogue as usize].shown.load(Ordering::Acquire));
+        super::hide_modal();
+        assert!(SLOTS[Place::Catalogue as usize].shown.load(Ordering::Acquire));
+        super::hide_catalogue();
+        assert!(!SLOTS[Place::Modal as usize].shown.load(Ordering::Acquire));
+
+    }
 
     fn row(spans: &[(u16, &str)]) -> Row {
         Row {
