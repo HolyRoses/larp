@@ -57,6 +57,24 @@ def main():
         result[name] = entry
         alloc = entry["allocation_calls_and_requested_bytes_per_bind"]
         print(f'{name},{entry["median_ns"]["before"]:.3f},{entry["median_ns"]["combined"]:.3f},{statistics.median(reductions):.2f},"{entry["paired_reduction_95pct_bootstrap_interval"]}",{alloc.get("before", ["NA"])[0]},{alloc.get("combined", ["NA"])[0]}')
+    comparison_rng = random.Random(54321)
+    for name, entry in result.items():
+        modes = samples[name]
+        if "pr2606" not in modes:
+            continue
+        entry["comparisons"] = {}
+        for baseline, candidate in [("before", "pr2606"), ("pr2606", "combined")]:
+            keys = sorted(modes[baseline])
+            assert keys == sorted(modes[candidate]), f"Unpaired {baseline}/{candidate}: {name}"
+            values = [100 * (1 - modes[candidate][key] / modes[baseline][key]) for key in keys]
+            boot = sorted(statistics.median(comparison_rng.choices(values, k=len(keys))) for _ in range(5000))
+            entry["comparisons"][candidate + "_vs_" + baseline] = {
+                "median_paired_time_reduction_percent": statistics.median(values),
+                "median_paired_ns_saved": statistics.median(modes[baseline][key]-modes[candidate][key] for key in keys),
+                "paired_reduction_95pct_bootstrap_interval": [boot[124], boot[4874]],
+            }
+        c = entry["comparisons"]["combined_vs_pr2606"]
+        print(f"vs PR2606: {name}: {entry['median_ns']['pr2606']:.3f} -> {entry['median_ns']['combined']:.3f} ns; paired reduction {c['median_paired_time_reduction_percent']:.2f}%; interval {c['paired_reduction_95pct_bootstrap_interval']}")
     output = {
         "interpretation": "Positive reduction means faster; negative means regression. These are isolated CPU helpers, not gameplay FPS. Bootstrap intervals describe sampled batches, not all sources of measurement uncertainty.",
         "cases": result,

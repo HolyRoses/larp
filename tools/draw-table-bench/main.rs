@@ -1,4 +1,5 @@
 //! Synthetic descriptor bookkeeping benchmark; no game data or GPU required.
+mod pr2606;
 #[path = "../../crates/larp-gpu/src/draw/table_work.rs"]
 mod table_work;
 
@@ -209,9 +210,17 @@ fn prepare<const DIRECT: bool>(f: &Fixture, work: &mut Work) {
     }
 }
 
+fn observe_parts(
+    twins: &[(u32, View, View)],
+    viewed: &[(u32, Kind)],
+    kinds: &[Option<Kind>],
+) -> usize {
+    black_box((twins, viewed, kinds));
+    twins.len() ^ (viewed.len() << 8) ^ (kinds.len() << 16)
+}
+
 fn observe(work: &Work) -> usize {
-    black_box((&work.twins, &work.viewed, &work.kinds));
-    work.twins.len() ^ (work.viewed.len() << 8) ^ (work.kinds.len() << 16)
+    observe_parts(&work.twins, &work.viewed, &work.kinds)
 }
 
 fn run(mode: usize, f: &Fixture, work: &mut Work) -> usize {
@@ -233,6 +242,10 @@ fn run(mode: usize, f: &Fixture, work: &mut Work) -> usize {
             let n = observe(work);
             work.clear();
             n
+        }
+        4 => {
+            let twins = pr2606::prepare(black_box(f), work);
+            observe_parts(&twins, &work.viewed, &work.kinds)
         }
         _ => unreachable!(),
     }
@@ -278,6 +291,10 @@ fn verify(f: &Fixture) {
             assert_eq!(expected.viewed, work.viewed, "{} viewed", f.name);
             assert_eq!(expected.kinds, work.kinds, "{} kinds", f.name);
         }
+        let twins = pr2606::prepare(f, &mut work);
+        assert_eq!(expected.twins, twins, "{} PR2606 twins", f.name);
+        assert_eq!(expected.viewed, work.viewed, "{} PR2606 viewed", f.name);
+        assert_eq!(expected.kinds, work.kinds, "{} PR2606 kinds", f.name);
     }
 }
 
@@ -288,7 +305,13 @@ fn main() {
     }
     let args: Vec<_> = std::env::args().collect();
     let rounds: usize = args.get(1).map(|s| s.parse().unwrap()).unwrap_or(15);
-    let names = ["before", "direct-only", "scratch-only", "combined"];
+    let names = [
+        "before",
+        "direct-only",
+        "scratch-only",
+        "combined",
+        "pr2606",
+    ];
     eprintln!(
         "verified {} fixtures; {} measured rounds; synthetic View={} bytes; Kind={} bytes; Option<Kind>={} bytes; allocation counting={}",
         fixtures.len(),
@@ -298,14 +321,15 @@ fn main() {
         size_of::<Option<Kind>>(),
         cfg!(feature = "count-allocations")
     );
+    eprintln!("PR2606 reference head: {}", pr2606::HEAD);
     println!(
         "round,case,mode,iterations,elapsed_ns,ns_per_bind,allocations,allocated_bytes,checksum"
     );
     for round in 0..rounds + 2 {
         for j in 0..fixtures.len() {
             let f = &fixtures[(j + round) % fixtures.len()];
-            for k in 0..4 {
-                let mode = (k + round) % 4;
+            for k in 0..names.len() {
+                let mode = (k + round) % names.len();
                 let mut work = Work::default();
                 for _ in 0..16 {
                     black_box(run(mode, f, &mut work));
@@ -352,6 +376,7 @@ fn main() {
         }
     }
     index_bench(rounds);
+    failure_bench(rounds);
 }
 
 /// Isolate the extra unique-slot bookkeeping during a fresh list build.
@@ -361,8 +386,8 @@ fn index_bench(rounds: usize) {
         let mut at = vec![0u16; count];
         let slots: Vec<u32> = (0..count as u32).collect();
         for round in 0..rounds + 2 {
-            for offset in 0..2 {
-                let mode = (round + offset) % 2;
+            for offset in 0..3 {
+                let mode = (round + offset) % 3;
                 let start = Instant::now();
                 let mut n = 0u64;
                 loop {
@@ -370,7 +395,7 @@ fn index_bench(rounds: usize) {
                         at.fill(0);
                         let mut unique = true;
                         for (i, &slot) in black_box(&slots).iter().enumerate() {
-                            if mode == 0 {
+                            if mode != 1 {
                                 at[slot as usize] = i as u16 + 1;
                             } else {
                                 table_work::index_entry(&mut at, &mut unique, slot, i as u16 + 1);
@@ -389,10 +414,83 @@ fn index_bench(rounds: usize) {
                         "{},new-map-{},{},{},{},{:.4},NA,NA,0",
                         round - 2,
                         count,
-                        if mode == 0 { "before" } else { "combined" },
+                        ["before", "combined", "pr2606"][mode],
                         n,
                         elapsed,
                         elapsed as f64 / n as f64
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A failure plus the next preparation, excluding any GPU/memory discovery.
+/// Baseline loses made; both repaired paths keep exactly that allocation.
+fn failure_cycle(mode: usize, table_failure: bool, scratch: &mut Vec<(u8, u32)>) -> bool {
+    let mut made = std::mem::take(scratch);
+    made.clear();
+    if table_failure {
+        made.push((0, u32::MAX));
+    } else {
+        made.extend((0..16).map(|k| (k, u32::from(k) * 128)));
+    }
+    black_box(&made);
+    match mode {
+        0 => {
+            drop(made);
+            false
+        }
+        1 => pr2606::failed_bind(scratch, made),
+        2 => table_work::failed_bind(scratch, made),
+        _ => unreachable!(),
+    }
+}
+
+fn failure_bench(rounds: usize) {
+    for (name, table_failure) in [("failed-table-bind", true), ("failed-memory-bind", false)] {
+        for round in 0..rounds + 2 {
+            for offset in 0..3 {
+                let mode = (round + offset) % 3;
+                let mut scratch = Vec::new();
+                for _ in 0..16 {
+                    black_box(failure_cycle(mode, table_failure, &mut scratch));
+                }
+                #[cfg(feature = "count-allocations")]
+                let before = (
+                    allocations::COUNT.load(std::sync::atomic::Ordering::Relaxed),
+                    allocations::BYTES.load(std::sync::atomic::Ordering::Relaxed),
+                );
+                let start = Instant::now();
+                let mut n = 0u64;
+                loop {
+                    for _ in 0..128 {
+                        black_box(failure_cycle(mode, table_failure, &mut scratch));
+                    }
+                    n += 128;
+                    if start.elapsed() >= Duration::from_millis(30) {
+                        break;
+                    }
+                }
+                let elapsed = start.elapsed().as_nanos();
+                #[cfg(feature = "count-allocations")]
+                let counts = (
+                    allocations::COUNT.load(std::sync::atomic::Ordering::Relaxed) - before.0,
+                    allocations::BYTES.load(std::sync::atomic::Ordering::Relaxed) - before.1,
+                );
+                #[cfg(not(feature = "count-allocations"))]
+                let counts = ("NA", "NA");
+                if round >= 2 {
+                    println!(
+                        "{},{},{},{},{},{:.4},{},{},0",
+                        round - 2,
+                        name,
+                        ["before", "pr2606", "combined"][mode],
+                        n,
+                        elapsed,
+                        elapsed as f64 / n as f64,
+                        counts.0,
+                        counts.1
                     );
                 }
             }
@@ -416,6 +514,23 @@ mod tests {
             work.clear();
         }
     }
+    #[test]
+    fn failed_bind_comparator_matches_rejection_and_retention() {
+        for table_failure in [false, true] {
+            let mut reference = Vec::with_capacity(64);
+            let mut candidate = Vec::with_capacity(64);
+            let reference_pointer = reference.as_ptr();
+            let candidate_pointer = candidate.as_ptr();
+            for _ in 0..3 {
+                assert!(!failure_cycle(1, table_failure, &mut reference));
+                assert!(!failure_cycle(2, table_failure, &mut candidate));
+                assert_eq!(reference, candidate);
+                assert_eq!(reference.as_ptr(), reference_pointer);
+                assert_eq!(candidate.as_ptr(), candidate_pointer);
+            }
+        }
+    }
+
     #[test]
     fn generated_sparse_layouts_match_original() {
         let mut seed = 0x12345678u64;

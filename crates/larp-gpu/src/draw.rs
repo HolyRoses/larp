@@ -3718,7 +3718,7 @@ impl State {
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
                      no free slot)"
                 );
-                return false;
+                return table_work::failed_bind(&mut self.scratch.made, made);
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
@@ -3731,7 +3731,7 @@ impl State {
                 let writes = writes && t.stores_by_address;
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
-                    return false;
+                    return table_work::failed_bind(&mut self.scratch.made, made);
                 };
                 Some(ready)
             } else {

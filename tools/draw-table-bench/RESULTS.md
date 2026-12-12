@@ -1,90 +1,115 @@
-# Native Windows measurements — December 12, 2026
+# Native Windows comparison with PR 2606 — December 12, 2026
 
-Measured these CPU helper changes against the original bookkeeping from
-`054e86347aa50684d03e90627fd8502eb7da1d47` on a Ryzen 7 5800X running
-Windows 11 Pro, build 26300. Rust 1.98.1, release optimization and
-`-C target-cpu=x86-64-v3` were used for every variant. The game was closed.
-The runner read the existing High performance power plan without changing it.
-Only benchmark processes were pinned to logical CPU 2, at normal priority.
+Common main base: `054e86347aa50684d03e90627fd8502eb7da1d47`.
+Reference PR 2606 head: `0220a5a4b0ae350231d239735dc80fecce6ef05a`.
+Machine: Ryzen 7 5800X, Windows 11 Pro build 26300, Rust 1.98.1,
+release MSVC x64 with `-C target-cpu=x86-64-v3`. Game closed; benchmark
+processes at normal priority on logical CPU 2. The High performance power
+plan was read without changing it.
 
-The before and after variants run in the same executable. Two independent
-timing passes contain 15 measured rounds each, with two additional warm-up
-rounds discarded per pass. Each case/mode batch lasts at least 30 ms; ordering
-rotates between rounds. The table reports the median of 30 batches per mode.
-Allocation counts come from a separate instrumented executable after warm-up,
-not from the timing executable. All native executable hashes matched the
-recorded cross-compile artifacts.
+The reference preserves fresh twins, reused viewed/kinds with empty guards,
+linear kind lookup and the two made-buffer hand-backs. The actual source port
+in `pr2606-on-base.patch` builds on the pinned base and passed its native
+correctness tests. Timings compare the CPU bookkeeping adapters in one
+executable, **not full State::bind, complete PR runtime performance or gameplay**.
 
-## Combined change
+Two independent passes each discard two warm-up rounds and measure 15 rounds
+of alternating/rotating modes, at least 30 ms per batch: 30 batches per case
+and mode. Allocation counts use a separate instrumented binary, three rounds.
+All data, per-pass medians and fixed-seed paired bootstrap intervals are in
+`results/windows-5800x/`. Negative reductions mean a regression.
 
-Times are nanoseconds per synthetic table preparation, or per fresh-map build
-for `new-map-*`. Percentages use the paired per-round reductions; rounded
-medians alone can give a slightly different ratio.
+## Same-base timings
 
-| Case | Before ns | Combined ns | Paired time reduction | Allocation/reallocation calls before → after |
+Times are nanoseconds per synthetic preparation. Fresh-map rows isolate index
+construction; failure rows isolate a failed preparation/retry cycle. Percentages
+are medians of paired per-round reductions and can differ from a ratio of
+rounded pooled medians.
+
+| Case | Main ns | PR 2606 ns | Candidate ns | Candidate time reduction vs PR 2606 |
 | --- | ---: | ---: | ---: | ---: |
-| Small mixed, 16 entries | 119.7 | 25.5 | 78.6% | 3 → 0 |
-| Medium mixed, 128 entries | 616.5 | 92.7 | 85.0% | 6 → 0 |
-| Sparse, 256 entries | 1613.2 | 241.9 | 85.0% | 8 → 0 |
-| Every slot, 1024 entries | 4098.7 | 418.4 | 89.8% | 11 → 0 |
-| Byte views only | 287.6 | 127.8 | 55.6% | 5 → 0 |
-| Duplicate half-view requests | 541.3 | 208.8 | 61.4% | 6 → 0 |
-| Overlapping layout classes | 679.7 | 347.5 | 48.8% | 8 → 0 |
-| Empty | 10.3 | 11.3 | −10.7% | 0 → 0 |
-| Small, no overrides | 10.1 | 11.3 | −11.3% | 0 → 0 |
-| New map, 16 entries | 11.0 | 11.0 | 0.9% | Not instrumented |
-| New map, 128 entries | 77.3 | 79.8 | −3.1% | Not instrumented |
-| New map, 1024 entries | 609.2 | 592.9 | 2.8% | Not instrumented |
+| small-mixed | 180.50 | 62.99 | 31.97 | 49.17% |
+| medium-mixed | 780.26 | 501.91 | 109.52 | 78.09% |
+| large-sparse | 1980.83 | 1450.68 | 283.26 | 80.33% |
+| large-every-slot | 5595.58 | 3759.33 | 471.59 | 87.44% |
+| byte-views-only | 379.26 | 113.66 | 151.17 | -32.88% |
+| duplicate-halves | 638.19 | 461.39 | 216.10 | 53.20% |
+| overlapping-layout | 905.55 | 506.78 | 544.89 | -7.61% |
+| empty | 11.16 | 9.46 | 15.42 | -63.16% |
+| small-no-overrides | 11.15 | 9.47 | 15.45 | -63.56% |
+| new-map-16 | 11.08 | 10.93 | 10.81 | 1.52% |
+| new-map-128 | 77.41 | 77.42 | 79.99 | -3.33% |
+| new-map-1024 | 604.79 | 601.48 | 588.12 | 2.29% |
+| failed-table-bind | 92.48 | 4.10 | 4.10 | 0.03% |
+| failed-memory-bind | 37.80 | 8.24 | 8.23 | -0.06% |
 
-The populated preparation cases improve consistently across both timing passes.
-Empty/no-override cases regress by approximately 1 ns. Fresh 128-entry map
-construction regresses by approximately 2.5 ns. The 16-entry and 1024-entry
-fresh-map paired bootstrap intervals include zero, so these runs do not
-establish a construction-time improvement for those sizes.
+The candidate is 49–87% faster than the reference in these half-view preparation
+cases, while it is approximately 33% slower in byte-view-only, 8% slower in
+overlapping-layout and 63% slower in empty/no-override cases. The empty-case
+penalty is about 6 ns; byte-only and overlapping penalties are about 38 ns.
+Fresh 128-entry map construction is about 2.6 ns slower (3.3%). Fresh 16/1024
+map intervals include zero, so these runs establish no gain there.
 
-Zero allocation counts apply to these three warmed scratch vectors, not to
-the entire renderer. Their first use and capacity growth still allocate;
-command-list recycling releases oversized retained capacities.
+The repaired failure paths are indistinguishable within the measured noise:
+roughly 4.1 ns for the table case and 8.2 ns for the memory case, with both
+versions keeping the allocation after warm-up.
 
-## Contribution of each change
+## Allocation/reallocation calls per warmed preparation
 
-| Case | Before ns | Direct only ns | Scratch only ns | Combined ns |
-| --- | ---: | ---: | ---: | ---: |
-| Small mixed | 119.7 | 126.6 | 33.1 | 25.5 |
-| Medium mixed | 616.5 | 363.6 | 328.0 | 92.7 |
-| Sparse | 1613.2 | 670.6 | 1114.1 | 241.9 |
-| Every slot | 4098.7 | 1033.3 | 3466.8 | 418.4 |
-| Byte views only | 287.6 | 324.0 | 128.0 | 127.8 |
-| Overlapping layout | 679.7 | 702.9 | 328.4 | 347.5 |
+| Case | Main | PR 2606 | Candidate |
+| --- | ---: | ---: | ---: |
+| small-mixed | 3 | 1 | 0 |
+| medium-mixed | 6 | 3 | 0 |
+| large-sparse | 8 | 4 | 0 |
+| large-every-slot | 11 | 4 | 0 |
+| byte-views-only | 5 | 0 | 0 |
+| duplicate-halves | 6 | 3 | 0 |
+| overlapping-layout | 8 | 3 | 0 |
+| empty | 0 | 0 | 0 |
+| small-no-overrides | 0 | 0 | 0 |
+| failed-table-bind | 1 | 0 | 0 |
+| failed-memory-bind | 1 | 0 | 0 |
 
-The direct-only helper path is not uniformly faster, especially with small
-tables or no kind lookups. That mode also includes helper extraction, so the
-columns are not an exact additive decomposition. Overlapping layouts retain
-the original first-entry linear search and benefit primarily from buffer reuse.
+Zero counts concern only the measured buffers after warm-up, not all renderer
+allocations. Initial use/capacity growth still allocate; command-list recycling
+continues to release oversized retained capacities.
 
-## Verification and limits
+## Variation between passes
 
-- Native standalone harness: 6 passed.
-- Native GPU tests: draw 37 passed / 4 ignored; descriptors 37 passed / 3 ignored;
-  table fills 4 passed; pipeline blobs 17 passed / 2 ignored.
-- The native per-adapter/driver/PIX PSO-scoping invariant passed.
-- Normal and diagnostics-enabled Windows GPU crate builds passed.
-- Portable generated/permuted-layout tests compare production helper outputs
-  with the original algorithm. Overlapping slots preserve the original
-  distinction between first-entry kind lookup and last-entry byte-view lookup.
-- The synthetic view and kind sizes (128 / 2 bytes; optional kind 2 bytes)
-  match the sizes reported by the real Windows GPU test binary.
+The allocation-heavy **main** baselines varied substantially. This was not
+observed to the same degree in the reference/candidate comparison. Examples:
 
-These are single-threaded, repeatedly reused synthetic inputs with mostly
-warm data. They do not establish the frequency of each case in the game.
-They exclude the surrounding `stage_lists` work, outer scratch ownership
-transfers, descriptor registry/format lookup, D3D12 calls, resource barriers,
-GPU execution and cross-thread contention. No gameplay FPS or visual
-improvement has been measured. Native gameplay/visual validation remains
-separate work before promoting the change.
+| Case | Main A / B ns | PR 2606 A / B ns | Candidate A / B ns |
+| --- | ---: | ---: | ---: |
+| small-mixed | 238.37 / 126.00 | 63.51 / 62.54 | 31.99 / 31.79 |
+| medium-mixed | 899.39 / 658.40 | 503.77 / 499.01 | 109.99 / 108.90 |
+| byte-views-only | 459.05 / 300.44 | 113.86 / 113.61 | 151.11 / 151.27 |
+| failed-table-bind | 155.76 / 31.83 | 4.11 / 4.08 | 4.11 / 4.09 |
 
-Raw data: `results/windows-5800x/`.
-`analyze.py <results-folder>` reproduces the medians, per-pass measurements,
-allocation counts and paired bootstrap intervals in `analysis.json`.
-The script uses a fixed resampling seed. Those intervals describe the recorded
-batches and do not include every source of system or workload uncertainty.
+The cause of main-baseline variation was not isolated. Do not treat pooled
+main-relative percentages as precise gains; use the per-pass results and
+allocation counts too. Bootstrap intervals describe the sampled batches, not
+all allocator/system effects. These inputs are mostly warm, single-threaded,
+and their gameplay frequency is unknown. Surrounding staging work, ownership
+transfers, descriptor discovery, D3D12 calls, GPU execution and contention are
+excluded. **No gameplay FPS or frame-time improvement is established.**
+
+## Correctness and build checks
+
+- Portable harness: 9 passed, with and without allocation instrumentation.
+- Candidate native Windows: 9 harness tests plus GPU draw 39, descriptor 37,
+  tablefill 4 and pipeline blobs 17 passed; 9 existing GPU tests ignored.
+- Same-base actual PR 2606 port: GPU draw 32, descriptor 37, tablefill 4 and
+  pipeline blobs 17 passed; 9 existing GPU tests ignored.
+- Candidate Windows normal and diagnostics GPU builds passed; reference Windows
+  GPU build passed. The PSO per-adapter/driver/PIX invariant passed natively.
+- Both new failure regressions fail in an isolated mutation that discards made
+  instead of returning it, and pass with restoration. Tests assert rejection,
+  pointer/capacity preservation, retained contents and clean reuse on retry.
+- All compared implementations match original table outputs over the fixed and
+  255 generated/permuted fixtures, including sparse and overlapping slots.
+- Native view/kind sizes match synthetic 128/2/2-byte shapes. CSV completeness
+  (900 rows per timing pass, 180 allocation rows) and binary hashes verified.
+
+Correctness tests use no timing assertions. Native gameplay/visual equivalence
+and D3D12 Debug Layer validation remain separate work.

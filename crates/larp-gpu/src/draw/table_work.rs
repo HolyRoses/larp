@@ -26,6 +26,14 @@ impl<V, K> Scratch<V, K> {
     }
 }
 
+/// A bind rejected before its normal scratch hand-back still keeps the
+/// allocation. The caller's next stage clears the returned contents.
+#[inline]
+pub(crate) fn failed_bind<T>(scratch: &mut Vec<T>, made: Vec<T>) -> bool {
+    *scratch = made;
+    false
+}
+
 /// `at` maps a table slot to its layout entry plus one; zero is a hole.
 #[inline]
 pub(crate) fn entry_at(entries: &[u32], at: &[u16], slot: u32) -> Option<u32> {
@@ -113,6 +121,43 @@ pub(crate) fn collect_kinds<V, K>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_table_bind_keeps_the_sentinel_buffer_for_retry() {
+        let mut scratch = Vec::<(u8, u32)>::with_capacity(64);
+        let (pointer, capacity) = (scratch.as_ptr(), scratch.capacity());
+        let mut made = std::mem::take(&mut scratch);
+        // table_lists failed: bind replaces partial results with its sentinel.
+        made.extend([(2, 128), (4, 256)]);
+        made.clear();
+        made.push((0, u32::MAX));
+        assert!(!failed_bind(&mut scratch, made));
+        assert_eq!(scratch.as_ptr(), pointer);
+        assert_eq!(scratch.capacity(), capacity);
+        assert_eq!(scratch, [(0, u32::MAX)]);
+        let mut retry = std::mem::take(&mut scratch);
+        retry.clear();
+        retry.push((6, 512));
+        assert_eq!(retry.as_ptr(), pointer);
+        assert_eq!(retry.capacity(), capacity);
+        assert_eq!(retry, [(6, 512)]);
+    }
+
+    #[test]
+    fn failed_memory_bind_keeps_completed_table_offsets_for_retry() {
+        let mut scratch = Vec::<(u8, u32)>::with_capacity(64);
+        let (pointer, capacity) = (scratch.as_ptr(), scratch.capacity());
+        for _ in 0..3 {
+            let mut made = std::mem::take(&mut scratch);
+            made.clear();
+            // Tables succeeded; the later memory_ready operation failed.
+            made.extend([(2, 128), (4, 256)]);
+            assert!(!failed_bind(&mut scratch, made));
+            assert_eq!(scratch.as_ptr(), pointer);
+            assert_eq!(scratch.capacity(), capacity);
+            assert_eq!(scratch, [(2, 128), (4, 256)]);
+        }
+    }
 
     #[test]
     fn lookup_handles_sparse_layout_and_all_entry_flags() {

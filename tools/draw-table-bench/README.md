@@ -1,43 +1,63 @@
 # Descriptor table bookkeeping benchmark
 
-This harness injects deterministic owned data into the production helpers in
-`crates/larp-gpu/src/draw/table_work.rs`. It needs no game files, GPU, network,
-or external Rust dependencies. It verifies the resulting twins, selected
-byte views, ordering and resource kinds against the original bookkeeping
-from commit `054e86347aa50684d03e90627fd8502eb7da1d47` before timing anything.
+This dependency-free harness feeds fixed owned data into the production helpers
+in `crates/larp-gpu/src/draw/table_work.rs`. No game files or GPU are needed.
+It compares twins, selected byte views, ordering and resource kinds against the
+original bookkeeping from main `054e86347aa50684d03e90627fd8502eb7da1d47`
+before timing. Generated tests also permute layouts and exercise overlapping
+classes, failures and retries.
 
-The measured operations are half-view collection, byte-view filtering and
-resource-kind lookup. The view-discovery callback returns synthetic 128-byte
-values. It does **not** measure D3D12 calls, descriptor registry lookup,
-format conversion, GPU execution, command submission or gameplay FPS.
+## Same-base reference
 
-The modes are `before` (fresh vectors and linear kind search), `direct-only`,
-`scratch-only` and `combined`. The helper-based modes include the shared-helper
-refactoring, so their differences are not an exact additive decomposition.
-Layouts with overlapping slots retain first-entry linear kind lookup; byte-view
-selection continues using the slot map's last-entry semantics.
+`pr2606.rs` freezes the CPU preparation behavior from PR 2606 head
+`0220a5a4b0ae350231d239735dc80fecce6ef05a`: fresh twin storage,
+reused viewed/kinds with their empty guards, linear first-entry kind lookup,
+and returning `made` on both bind failures. `pr2606-on-base.patch` ports that
+change onto the same main revision, preserving that base's packed-shift handling.
+The actual port is separately compiled and correctness-tested on Windows.
 
-Fixtures cover empty/no-override paths, 16-entry and 128-entry tables, sparse
-tables, 1024 entries, byte views alone, duplicate half-view requests and
-overlapping layout classes. Generated regression cases also permute entry order
-and rebuild the slot map. `new-map-*` cases separately measure the extra
-unique-slot tracking during fresh-list construction; the other cases model
-repeated preparation using a list which is already built.
+The `before`, `pr2606` and `combined` modes run in the same executable with the
+same synthetic callback and inputs. `direct-only` and `scratch-only` are
+additional ablations; **scratch-only is not the PR 2606 implementation**, since
+it also reuses twins. Helper-based ablations include helper extraction, so their
+costs are not an exact additive decomposition.
 
-Each timed batch lasts at least 30 ms. Two warm-up rounds are discarded, and
-case and mode order rotate between rounds. The runner takes two independent
-15-round timing runs and a separate allocation-counting run. Allocation counting
-uses a different executable so its atomic counters do not distort reported
-timings. The uninstrumented executable's allocation columns are unused;
-allocation results must come from `allocations.csv`.
+The measured preparation operations are half-view collection, byte-view
+filtering and kind lookup. The discovery callback supplies synthetic 128-byte
+values; kind/optional-kind sizes are both 2 bytes, matching native types.
+The harness excludes D3D12 calls, descriptor registry/format discovery,
+outer scratch ownership transfers, GPU execution and gameplay FPS. The reference
+mode is a synthetic comparison of those CPU routines, not a full-game A/B.
 
-Run portable regression tests from the repository root:
+## Measurements
+
+Nine preparation fixtures cover empty/no-override paths, 16/128-entry mixed
+tables, sparse tables, 1024 entries, byte views, duplicate half requests and
+overlapping classes. Three `new-map-*` cases isolate fresh index construction.
+Two `failed-*-bind` cases measure a failure/retry cycle: main discards `made`,
+while PR 2606 and the candidate retain its allocation. Those cycles exclude
+actual table/memory discovery failures and their GPU work.
+
+Each batch runs at least 30 ms. Case/mode order rotates; two warm-up rounds are
+discarded. The runner captures two 15-round timing passes and one separate
+3-round allocation pass. Each timing CSV has 900 measured rows; allocation CSV
+has 180. Allocation counting uses a separate binary so its atomics do not
+contaminate the timing executable. `NA` allocation fields are not instrumented.
+Warm-up and capacity growth still allocate; zero counts concern warmed buffers.
+
+See `RESULTS.md` and `results/windows-5800x/` for all measured cases, both passes,
+allocation counts and uncertainty. These repeatedly reused inputs are mostly
+warm and do not establish the mixture of cases in gameplay. The recorded main
+allocation-heavy baselines varied substantially between passes; report that
+spread instead of generalizing pooled percentages to gameplay.
+
+## Build and run
 
 ```sh
 cargo test --manifest-path tools/draw-table-bench/Cargo.toml
 ```
 
-Build on Windows, using the same compiler and CPU flags for both executables:
+On Windows, use identical compiler/CPU flags for both executables:
 
 ```powershell
 $env:RUSTFLAGS='-C target-cpu=x86-64-v3'
@@ -47,18 +67,26 @@ cargo build --release --features count-allocations --manifest-path tools/draw-ta
 Copy-Item tools/draw-table-bench/target/release/draw-table-bench.exe ./draw-table-allocations.exe
 ```
 
-Alternatively use `cargo xwin build --target x86_64-pc-windows-msvc` on macOS
-with the same manifest and release flags. Build the portable test executable
-with `cargo test --release --no-run` and copy it as `draw-table-tests.exe`.
-Place the three executables beside `run.ps1` in a separate benchmark folder.
+On macOS use `cargo xwin build --target x86_64-pc-windows-msvc` with the same
+manifest and flags. Build the portable test executable using
+`cargo test --release --no-run`, then copy it as `draw-table-tests.exe`.
+Place these binaries beside `run.ps1` in a separate benchmark folder. An optional
+`larp-gpu-tests.exe` runs the focused production GPU tests before timing.
+For the reference port, apply `pr2606-on-base.patch` with `git apply --unidiff-zero` in a separate checkout of
+the pinned main revision, then build its GPU tests normally.
 
-Close the game and other heavy applications, then run `run.ps1`. It checks that
-larp is closed, records hardware and binary hashes, runs regression tests, and
-writes timestamped CSV results. Timing processes use logical CPU 2, normal
-priority; this changes only the benchmark process. The script does not change
-drivers, game settings, saves, caches or system security settings.
+Close the game and heavy applications, then run `run.ps1`. The runner checks
+that larp is closed, records hardware/binary hashes and checks complete libtest
+summaries and CSV row counts. Timing processes use logical CPU 2, normal priority;
+this changes only the benchmark process. It does not change drivers, game
+settings, saves, caches or system security settings.
 
-Compare per-case timing distributions across both runs, including small/empty
-controls and fresh-map costs. These are isolated CPU operation measurements,
-not claims of an FPS increase. Native rendering and visual equivalence remain
-separate validation work before promoting a change to gameplay.
+```sh
+python3 tools/draw-table-bench/analyze.py tools/draw-table-bench/results/windows-5800x
+```
+
+The analysis pairs the same file/round across modes and reports medians,
+per-pass medians, allocation counts and bootstrap intervals using fixed seeds.
+Positive time reductions mean faster; negative reductions mean regression.
+Intervals describe recorded batches and do not include every source of system
+or workload uncertainty. Correctness tests contain no timing assertions.
