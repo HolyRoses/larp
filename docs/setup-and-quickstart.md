@@ -163,7 +163,9 @@ Larp does not require an external launcher, but if you want to build and launch 
 
 ## 6. MFG Unlocker and Streamline DLSS Frame Generation
 
-For which generator works on which card, and the OptiScaler + MFG Unlocker setup for RTX 20/30 cards (2x–6x), see [frame-generation.md](frame-generation.md).
+**Enable Hardware-accelerated GPU Scheduling (HAGS) in Windows and restart the PC before using Streamline DLSS frame generation.** Open **Settings → System → Display → Graphics → Default graphics settings** (or **Advanced graphics settings**), enable **Hardware-accelerated GPU scheduling**, then reboot. Without it, Streamline reports `OS hardware scheduling disabled`, including when MFG Unlocker is installed.
+
+For the direct MFG Unlocker + Streamline DLSS route, the alternative OptiScaler + XeFG setup, and how to verify which generator is actually running, see [frame-generation.md](frame-generation.md).
 
 Use this when you want DLSS Frame Generation / Multi-Frame Generation through [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (typically on RTX 30-series cards), or the built-in unlocker on RTX 40/50. An external unlocker hooks NVIDIA Streamline, not larp's default NGX path. The Streamline backend was merged in #133; from v1.1.7 it is picked automatically for the unlocker when the files are there (#492, #438, #473).
 
