@@ -5539,7 +5539,6 @@ impl State {
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
         let mut tables = std::mem::take(&mut self.scratch.tables);
-        tables.clear();
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected, &mut tables);
@@ -5547,8 +5546,9 @@ impl State {
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
-        // Even a failed stage must release views before keeping its vector capacity.
-        tables.clear();
+        // Release views even on failure. Copy-only offsets/kinds are refreshed
+        // by their collectors when used; retaining them owns no resources.
+        tables.finish();
         self.scratch.tables = tables;
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
@@ -5933,9 +5933,7 @@ impl State {
                 built.records.clear();
                 built.records.resize(built.entries.len(), None);
             }
-            if !from_before {
-                built.unique_slots = true;
-            }
+            let mut overlaps = 0;
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
             let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
@@ -6004,13 +6002,16 @@ impl State {
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 if !from_before {
-                    table_work::index_entry(&mut built.at, &mut built.unique_slots, k, i as u16 + 1);
+                    table_work::index_entry(&mut built.at, &mut overlaps, k, i as u16 + 1);
                 } else {
                     built.at[k as usize] = i as u16 + 1;
                 }
                 built.records[i] = record;
                 Some(walked(e, &entry))
             })?;
+            if !from_before {
+                built.unique_slots = overlaps == 0;
+            }
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }

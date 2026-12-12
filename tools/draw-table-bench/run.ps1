@@ -13,7 +13,7 @@ function Run-Checked($file,$arguments,$name){
  $p.WaitForExit();$p.Refresh()
  if($p.ExitCode -ne 0){throw "$name failed: $($p.ExitCode)"}
  $rows=@(Import-Csv (Join-Path $out ($name+'.csv')))
- $expected=60*[int]$arguments[0]
+ $expected=74*[int]$arguments[0]
  if($rows.Count -ne $expected){throw "$name incomplete: $($rows.Count) rows, expected $expected"}
 }
 & .\draw-table-tests.exe --test-threads=1 --nocapture *> (Join-Path $out 'regression-tests.log')

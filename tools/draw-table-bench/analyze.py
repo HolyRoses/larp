@@ -63,7 +63,10 @@ def main():
         if "pr2606" not in modes:
             continue
         entry["comparisons"] = {}
-        for baseline, candidate in [("before", "pr2606"), ("pr2606", "combined")]:
+        pairs = [("before", "pr2606"), ("pr2606", "combined")]
+        if "previous" in modes:
+            pairs.append(("previous", "combined"))
+        for baseline, candidate in pairs:
             keys = sorted(modes[baseline])
             assert keys == sorted(modes[candidate]), f"Unpaired {baseline}/{candidate}: {name}"
             values = [100 * (1 - modes[candidate][key] / modes[baseline][key]) for key in keys]
@@ -74,6 +77,9 @@ def main():
                 "paired_reduction_95pct_bootstrap_interval": [boot[124], boot[4874]],
             }
         c = entry["comparisons"]["combined_vs_pr2606"]
+        if "combined_vs_previous" in entry["comparisons"]:
+            prior = entry["comparisons"]["combined_vs_previous"]
+            print(f"vs previous: {name}: {entry['median_ns']['previous']:.3f} -> {entry['median_ns']['combined']:.3f} ns; paired reduction {prior['median_paired_time_reduction_percent']:.2f}%; interval {prior['paired_reduction_95pct_bootstrap_interval']}")
         print(f"vs PR2606: {name}: {entry['median_ns']['pr2606']:.3f} -> {entry['median_ns']['combined']:.3f} ns; paired reduction {c['median_paired_time_reduction_percent']:.2f}%; interval {c['paired_reduction_95pct_bootstrap_interval']}")
     output = {
         "interpretation": "Positive reduction means faster; negative means regression. These are isolated CPU helpers, not gameplay FPS. Bootstrap intervals describe sampled batches, not all sources of measurement uncertainty.",

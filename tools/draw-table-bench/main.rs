@@ -1,5 +1,6 @@
 //! Synthetic descriptor bookkeeping benchmark; no game data or GPU required.
 mod pr2606;
+mod previous_work;
 #[path = "../../crates/larp-gpu/src/draw/table_work.rs"]
 mod table_work;
 
@@ -24,6 +25,7 @@ enum Kind {
     Other(u8),
 }
 type Work = Scratch<View, Kind>;
+type PreviousWork = previous_work::Scratch<View, Kind>;
 const INDEX: u32 = 0xffff;
 
 #[cfg(feature = "count-allocations")]
@@ -83,9 +85,9 @@ impl Fixture {
             .collect();
         let slots = entries.last().map_or(0, |e| (e & INDEX) as usize + 1);
         let mut at = vec![0; slots];
-        let mut unique_slots = true;
+        let mut overlaps = 0;
         for (i, &entry) in entries.iter().enumerate() {
-            table_work::index_entry(&mut at, &mut unique_slots, entry & INDEX, i as u16 + 1);
+            table_work::index_entry(&mut at, &mut overlaps, entry & INDEX, i as u16 + 1);
         }
         let pick = |i: usize| entries[(i * 37 + count / 2) % count] & INDEX;
         let halves = (0..halves)
@@ -103,7 +105,7 @@ impl Fixture {
         let bytes = (0..bytes).map(|i| pick(i) as u16).collect();
         Self {
             name,
-            unique_slots,
+            unique_slots: overlaps == 0,
             entries,
             at,
             bytes,
@@ -210,6 +212,28 @@ fn prepare<const DIRECT: bool>(f: &Fixture, work: &mut Work) {
     }
 }
 
+fn prepare_previous(f: &Fixture, work: &mut PreviousWork) {
+    previous_work::collect_twins(&f.halves, &mut work.twins, |slot| f.find(slot));
+    previous_work::collect_viewed(
+        &f.entries,
+        &f.at,
+        &f.bytes,
+        &f.slot_bits,
+        f.every_slot,
+        |k| f.reads(k),
+        kind,
+        &mut work.viewed,
+    );
+    previous_work::collect_kinds(
+        &f.entries,
+        &f.at,
+        f.unique_slots,
+        &work.twins,
+        kind,
+        &mut work.kinds,
+    );
+}
+
 fn observe_parts(
     twins: &[(u32, View, View)],
     viewed: &[(u32, Kind)],
@@ -223,7 +247,7 @@ fn observe(work: &Work) -> usize {
     observe_parts(&work.twins, &work.viewed, &work.kinds)
 }
 
-fn run(mode: usize, f: &Fixture, work: &mut Work) -> usize {
+fn run(mode: usize, f: &Fixture, work: &mut Work, previous: &mut PreviousWork) -> usize {
     match mode {
         0 => observe(&original(black_box(f))),
         1 => {
@@ -234,18 +258,24 @@ fn run(mode: usize, f: &Fixture, work: &mut Work) -> usize {
         2 => {
             prepare::<false>(black_box(f), work);
             let n = observe(work);
-            work.clear();
+            work.finish();
             n
         }
         3 => {
             prepare::<true>(black_box(f), work);
             let n = observe(work);
-            work.clear();
+            work.finish();
             n
         }
         4 => {
             let twins = pr2606::prepare(black_box(f), work);
             observe_parts(&twins, &work.viewed, &work.kinds)
+        }
+        5 => {
+            prepare_previous(black_box(f), previous);
+            let n = observe_parts(&previous.twins, &previous.viewed, &previous.kinds);
+            previous.clear();
+            n
         }
         _ => unreachable!(),
     }
@@ -255,14 +285,11 @@ fn fixtures() -> Vec<Fixture> {
     let mut overlap = Fixture::new("overlapping-layout", 128, 16, 24, false, true);
     overlap.entries.extend((0..32).map(|k| k | 2 << 16));
     overlap.at.fill(0);
+    let mut overlaps = 0;
     for (i, &entry) in overlap.entries.iter().enumerate() {
-        table_work::index_entry(
-            &mut overlap.at,
-            &mut overlap.unique_slots,
-            entry & INDEX,
-            i as u16 + 1,
-        );
+        table_work::index_entry(&mut overlap.at, &mut overlaps, entry & INDEX, i as u16 + 1);
     }
+    overlap.unique_slots = overlaps == 0;
     assert!(!overlap.unique_slots);
     vec![
         Fixture::new("empty", 0, 0, 0, false, false),
@@ -295,6 +322,15 @@ fn verify(f: &Fixture) {
         assert_eq!(expected.twins, twins, "{} PR2606 twins", f.name);
         assert_eq!(expected.viewed, work.viewed, "{} PR2606 viewed", f.name);
         assert_eq!(expected.kinds, work.kinds, "{} PR2606 kinds", f.name);
+        let mut previous = PreviousWork::default();
+        prepare_previous(f, &mut previous);
+        assert_eq!(expected.twins, previous.twins, "{} previous twins", f.name);
+        assert_eq!(
+            expected.viewed, previous.viewed,
+            "{} previous viewed",
+            f.name
+        );
+        assert_eq!(expected.kinds, previous.kinds, "{} previous kinds", f.name);
     }
 }
 
@@ -311,6 +347,7 @@ fn main() {
         "scratch-only",
         "combined",
         "pr2606",
+        "previous",
     ];
     eprintln!(
         "verified {} fixtures; {} measured rounds; synthetic View={} bytes; Kind={} bytes; Option<Kind>={} bytes; allocation counting={}",
@@ -325,14 +362,19 @@ fn main() {
     println!(
         "round,case,mode,iterations,elapsed_ns,ns_per_bind,allocations,allocated_bytes,checksum"
     );
+    if args.get(2).is_some_and(|scope| scope == "index") {
+        index_bench(rounds);
+        return;
+    }
     for round in 0..rounds + 2 {
         for j in 0..fixtures.len() {
             let f = &fixtures[(j + round) % fixtures.len()];
             for k in 0..names.len() {
                 let mode = (k + round) % names.len();
                 let mut work = Work::default();
+                let mut previous = PreviousWork::default();
                 for _ in 0..16 {
-                    black_box(run(mode, f, &mut work));
+                    black_box(run(mode, f, &mut work, &mut previous));
                 }
                 #[cfg(feature = "count-allocations")]
                 let before = (
@@ -343,7 +385,7 @@ fn main() {
                 let (mut n, mut checksum) = (0u64, 0usize);
                 loop {
                     for _ in 0..128 {
-                        checksum = checksum.wrapping_add(run(mode, f, &mut work));
+                        checksum = checksum.wrapping_add(run(mode, f, &mut work, &mut previous));
                     }
                     n += 128;
                     if start.elapsed() >= Duration::from_millis(30) {
@@ -386,20 +428,34 @@ fn index_bench(rounds: usize) {
         let mut at = vec![0u16; count];
         let slots: Vec<u32> = (0..count as u32).collect();
         for round in 0..rounds + 2 {
-            for offset in 0..3 {
-                let mode = (round + offset) % 3;
+            for offset in 0..4 {
+                let mode = (round + offset) % 4;
                 let start = Instant::now();
                 let mut n = 0u64;
                 loop {
                     for _ in 0..128 {
                         at.fill(0);
                         let mut unique = true;
+                        let mut overlaps = 0;
                         for (i, &slot) in black_box(&slots).iter().enumerate() {
-                            if mode != 1 {
-                                at[slot as usize] = i as u16 + 1;
-                            } else {
-                                table_work::index_entry(&mut at, &mut unique, slot, i as u16 + 1);
+                            match mode {
+                                1 => table_work::index_entry(
+                                    &mut at,
+                                    &mut overlaps,
+                                    slot,
+                                    i as u16 + 1,
+                                ),
+                                3 => previous_work::index_entry(
+                                    &mut at,
+                                    &mut unique,
+                                    slot,
+                                    i as u16 + 1,
+                                ),
+                                _ => at[slot as usize] = i as u16 + 1,
                             }
+                        }
+                        if mode == 1 {
+                            unique = overlaps == 0;
                         }
                         black_box((&at, unique));
                     }
@@ -414,7 +470,7 @@ fn index_bench(rounds: usize) {
                         "{},new-map-{},{},{},{},{:.4},NA,NA,0",
                         round - 2,
                         count,
-                        ["before", "combined", "pr2606"][mode],
+                        ["before", "combined", "pr2606", "previous"][mode],
                         n,
                         elapsed,
                         elapsed as f64 / n as f64
@@ -443,6 +499,7 @@ fn failure_cycle(mode: usize, table_failure: bool, scratch: &mut Vec<(u8, u32)>)
         }
         1 => pr2606::failed_bind(scratch, made),
         2 => table_work::failed_bind(scratch, made),
+        3 => previous_work::failed_bind(scratch, made),
         _ => unreachable!(),
     }
 }
@@ -450,8 +507,8 @@ fn failure_cycle(mode: usize, table_failure: bool, scratch: &mut Vec<(u8, u32)>)
 fn failure_bench(rounds: usize) {
     for (name, table_failure) in [("failed-table-bind", true), ("failed-memory-bind", false)] {
         for round in 0..rounds + 2 {
-            for offset in 0..3 {
-                let mode = (round + offset) % 3;
+            for offset in 0..4 {
+                let mode = (round + offset) % 4;
                 let mut scratch = Vec::new();
                 for _ in 0..16 {
                     black_box(failure_cycle(mode, table_failure, &mut scratch));
@@ -485,7 +542,7 @@ fn failure_bench(rounds: usize) {
                         "{},{},{},{},{},{:.4},{},{},0",
                         round - 2,
                         name,
-                        ["before", "pr2606", "combined"][mode],
+                        ["before", "pr2606", "combined", "previous"][mode],
                         n,
                         elapsed,
                         elapsed as f64 / n as f64,
@@ -511,7 +568,7 @@ mod tests {
             assert_eq!(expected.twins, work.twins);
             assert_eq!(expected.viewed, work.viewed);
             assert_eq!(expected.kinds, work.kinds);
-            work.clear();
+            work.finish();
         }
     }
     #[test]

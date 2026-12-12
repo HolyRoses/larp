@@ -5,7 +5,12 @@ in `crates/larp-gpu/src/draw/table_work.rs`. No game files or GPU are needed.
 It compares twins, selected byte views, ordering and resource kinds against the
 original bookkeeping from main `054e86347aa50684d03e90627fd8502eb7da1d47`
 before timing. Generated tests also permute layouts and exercise overlapping
-classes, failures and retries.
+classes, failures and retries. Production collectors have explicit empty guards
+and select unique/overlapping kind lookup once per table. `finish()` always drops
+twins; copy-only viewed/kind metadata is refreshed by its collector when used.
+The retained capacities still follow the command-list recycling bound.
+Fresh index construction ORs previous nonzero entry markers into a local integer
+and converts it to the uniqueness flag once, avoiding per-entry boolean work.
 
 ## Same-base reference
 
@@ -16,8 +21,12 @@ and returning `made` on both bind failures. `pr2606-on-base.patch` ports that
 change onto the same main revision, preserving that base's packed-shift handling.
 The actual port is separately compiled and correctness-tested on Windows.
 
-The `before`, `pr2606` and `combined` modes run in the same executable with the
-same synthetic callback and inputs. `direct-only` and `scratch-only` are
+The `before`, `pr2606`, `previous` and `combined` modes run in the same executable
+with the same synthetic callback and inputs. `previous_work.rs` freezes the
+runtime helpers from public commit `a4f4573e51cd93387a12050143da53f07939bb36`
+and the adapter keeps its old clear-all cleanup protocol. This measures whether
+the refinement preserves the previous candidate's gains, not just its relation
+to main or PR 2606. `direct-only` and `scratch-only` are
 additional ablations; **scratch-only is not the PR 2606 implementation**, since
 it also reuses twins. Helper-based ablations include helper extraction, so their
 costs are not an exact additive decomposition.
@@ -40,16 +49,15 @@ actual table/memory discovery failures and their GPU work.
 
 Each batch runs at least 30 ms. Case/mode order rotates; two warm-up rounds are
 discarded. The runner captures two 15-round timing passes and one separate
-3-round allocation pass. Each timing CSV has 900 measured rows; allocation CSV
-has 180. Allocation counting uses a separate binary so its atomics do not
+3-round allocation pass. Each timing CSV has 1110 measured rows; allocation CSV
+has 222. Allocation counting uses a separate binary so its atomics do not
 contaminate the timing executable. `NA` allocation fields are not instrumented.
 Warm-up and capacity growth still allocate; zero counts concern warmed buffers.
 
 See `RESULTS.md` and `results/windows-5800x/` for all measured cases, both passes,
 allocation counts and uncertainty. These repeatedly reused inputs are mostly
-warm and do not establish the mixture of cases in gameplay. The recorded main
-allocation-heavy baselines varied substantially between passes; report that
-spread instead of generalizing pooled percentages to gameplay.
+warm and do not establish the mixture of cases in gameplay. Allocator-heavy main baselines can vary; report the per-pass spread
+rather than generalizing pooled percentages to gameplay.
 
 ## Build and run
 
@@ -72,8 +80,9 @@ manifest and flags. Build the portable test executable using
 `cargo test --release --no-run`, then copy it as `draw-table-tests.exe`.
 Place these binaries beside `run.ps1` in a separate benchmark folder. An optional
 `larp-gpu-tests.exe` runs the focused production GPU tests before timing.
-For the reference port, apply `pr2606-on-base.patch` with `git apply --unidiff-zero` in a separate checkout of
-the pinned main revision, then build its GPU tests normally.
+For the reference port, apply `pr2606-on-base.patch` with
+`git apply --unidiff-zero` in a separate checkout of the pinned main revision,
+then build its GPU tests normally.
 
 Close the game and heavy applications, then run `run.ps1`. The runner checks
 that larp is closed, records hardware/binary hashes and checks complete libtest
@@ -84,6 +93,9 @@ settings, saves, caches or system security settings.
 ```sh
 python3 tools/draw-table-bench/analyze.py tools/draw-table-bench/results/windows-5800x
 ```
+
+An optional second benchmark argument `index` runs only fresh-map cases, e.g.
+`draw-table-bench.exe 15 index`.
 
 The analysis pairs the same file/round across modes and reports medians,
 per-pass medians, allocation counts and bootstrap intervals using fixed seeds.

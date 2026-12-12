@@ -12,30 +12,30 @@
   "fixture_optional_kind_bytes": 2,
   "base_commit": "054e86347aa50684d03e90627fd8502eb7da1d47",
   "reference_pr2606_head": "0220a5a4b0ae350231d239735dc80fecce6ef05a",
-  "reference_port_patch_sha256": "7c59eb88b9b13134067da0d20b796f58184e31eba996a2ca17c4c82830b064b9",
-  "capture_date_utc": "2026-12-12T07:28:19.9506549Z",
+  "previous_candidate_commit": "a4f4573e51cd93387a12050143da53f07939bb36",
+  "capture_date_utc": "2026-12-12T07:56:01.4696662Z",
   "source_sha256": {
-    "crates/larp-gpu/src/draw.rs": "6c1505d849cd1cc27344e67bb11d8574467a0e467d12f44a80fb4b9ed4a9ce60",
-    "crates/larp-gpu/src/draw/table_work.rs": "acc787bcbaca98e0d2e8bf526c63b853013d83039b4c3c5987b4ade7ddeca188",
-    "tools/draw-table-bench/main.rs": "4f6869afe626a7d50c77bdf206e1de86469ccdda70b436bab089882510507c45",
-    "tools/draw-table-bench/pr2606.rs": "4aa84ab6c2d23bfc3ba3c2cca4d374d82a3c384bc8bfbc69afd792cbd9249cc5"
+    "crates/larp-gpu/src/draw.rs": "42a7b1422f7ce357d3c77701260a4bb1f325adfbeab243d877c78814b07240dd",
+    "crates/larp-gpu/src/draw/table_work.rs": "37c497218bbd1acc830908b85a15f3ea9f95daafb5b628049147c8edf77974d1",
+    "tools/draw-table-bench/main.rs": "af9dedca7f189992e60c5a2334111a7547b917d80e3f0fcb2634d3eb8d8418e0",
+    "tools/draw-table-bench/pr2606.rs": "4aa84ab6c2d23bfc3ba3c2cca4d374d82a3c384bc8bfbc69afd792cbd9249cc5",
+    "tools/draw-table-bench/previous_work.rs": "bb469cf768313e8de0545fe00eab632b5f30b346873dc503b474aa40a06cd705"
   },
   "binaries_sha256": {
-    "larp-gpu-tests.exe": "81c3d2ccb8411d9cd37a2830d15effe3bdfd576eeb72aea2d498b12496576cfe",
-    "draw-table-tests.exe": "31c7181ebaa077ac1580275fefb82ecd45e6923f94a5fb901997baf824e09c80",
-    "draw-table-allocations.exe": "d358d4634f448bc58594d11fe3a88e1aa0ac7c08b6fe25fdf6ab78743f3ff831",
-    "draw-table-bench.exe": "ea2a783d5b5abfabb12e5db9f528088bea10b27a97af79f0c9db5d519ac7c5b4"
+    "larp-gpu-tests.exe": "935b8969cfd3ebbcc022ad5ba1c88d4c8110e6374272c9a0d6be92dd8695cdef",
+    "draw-table-tests.exe": "bbf724ecbec867662fa6203c24775f2b707e2f4999854960b2e65860bba8275e",
+    "draw-table-allocations.exe": "8c368c1cbe4dd91404f9c7f3c97b4c1fafc5e7212c99f116a47b5126bdf17735",
+    "draw-table-bench.exe": "97f5607fb6be44ed5bd4706f8be95d0af9c1d9e0ce93f291a5ce5de31e531151"
   },
-  "notes": "Same-base synthetic bookkeeping comparison. No gameplay FPS claim. Main allocation-heavy timings varied between passes; per-pass medians are included.",
+  "reference_port_patch_sha256": "7c59eb88b9b13134067da0d20b796f58184e31eba996a2ca17c4c82830b064b9",
   "verification": {
-    "candidate_native_harness_passed": 9,
-    "candidate_native_gpu_passed": 97,
-    "candidate_native_gpu_ignored": 9,
-    "reference_native_gpu_passed": 90,
-    "reference_native_gpu_ignored": 9,
-    "candidate_windows_normal_and_diagnostics_builds": "passed",
-    "reference_windows_gpu_build": "passed",
-    "buffer_discard_mutation": "both new regression tests failed as expected",
-    "reference_gpu_test_sha256": "85e0765746b5d4a16a51ff924b237605f91c420f47b64414de04adc5930af8f0"
-  }
+    "portable_tests": 10,
+    "native_harness_passed": 10,
+    "native_gpu_passed": 98,
+    "native_gpu_ignored": 9,
+    "windows_normal_and_diagnostics_builds": "passed",
+    "reference_port_native_gpu_passed": 90,
+    "reference_port_native_gpu_ignored": 9
+  },
+  "notes": "Same-executable synthetic CPU comparison. No gameplay FPS claim. Previous mode freezes the public a4f4573e runtime helpers (before cfg(test)) and its cleanup protocol."
 }

@@ -17,12 +17,11 @@ impl<V, K> Default for Scratch<V, K> {
     }
 }
 
-impl<V, K> Scratch<V, K> {
-    /// Drop views promptly, including after a failed stage, but keep the room.
-    pub fn clear(&mut self) {
+impl<V, K: Copy> Scratch<V, K> {
+    /// Drop the owned views on every exit. Copy-only metadata is overwritten
+    /// by its collector when next used; it cannot keep a resource alive.
+    pub fn finish(&mut self) {
         self.twins.clear();
-        self.viewed.clear();
-        self.kinds.clear();
     }
 }
 
@@ -42,11 +41,12 @@ pub(crate) fn entry_at(entries: &[u32], at: &[u16], slot: u32) -> Option<u32> {
         .copied()
 }
 
-/// Fill a new table's zeroed slot map, retaining last-entry lookup semantics.
+/// Fill a new table's zeroed slot map, retaining last-entry semantics.
+/// `overlaps` ORs the previous one-based markers: zero means no duplicate.
 #[inline]
-pub(crate) fn index_entry(at: &mut [u16], unique: &mut bool, slot: u32, entry: u16) {
+pub(crate) fn index_entry(at: &mut [u16], overlaps: &mut u16, slot: u32, entry: u16) {
     let previous = &mut at[slot as usize];
-    *unique &= *previous == 0;
+    *overlaps |= *previous;
     *previous = entry;
 }
 
@@ -79,19 +79,25 @@ pub(crate) fn collect_viewed<K>(
     out: &mut Vec<(u32, K)>,
 ) {
     out.clear();
-    out.extend(bytes.iter().filter_map(|&slot| {
-        let named = slot_bits
-            .get(slot as usize / 64)
-            .is_some_and(|w| w & (1 << (slot % 64)) != 0);
-        if (every_slot || named) && reads(u32::from(slot)) {
-            Some((
-                u32::from(slot),
-                kind(entry_at(entries, at, u32::from(slot))?),
-            ))
-        } else {
-            None
-        }
-    }));
+    if bytes.is_empty() {
+        return;
+    }
+    out.extend(
+        bytes
+            .iter()
+            .filter(|&&slot| {
+                let named = slot_bits
+                    .get(slot as usize / 64)
+                    .is_some_and(|w| w & (1 << (slot % 64)) != 0);
+                (every_slot || named) && reads(u32::from(slot))
+            })
+            .filter_map(|&slot| {
+                Some((
+                    u32::from(slot),
+                    kind(entry_at(entries, at, u32::from(slot))?),
+                ))
+            }),
+    );
 }
 
 pub(crate) fn collect_kinds<V, K>(
@@ -103,19 +109,25 @@ pub(crate) fn collect_kinds<V, K>(
     out: &mut Vec<Option<K>>,
 ) {
     out.clear();
-    out.extend(twins.iter().map(|(slot, ..)| {
-        let entry = if unique_slots {
-            entry_at(entries, at, *slot)
-        } else {
-            // `at` names the last entry of overlapping layouts. The original
-            // kind lookup uses the first, which may have a different class.
+    if twins.is_empty() {
+        return;
+    }
+    if unique_slots {
+        out.extend(
+            twins
+                .iter()
+                .map(|(slot, ..)| entry_at(entries, at, *slot).map(&kind)),
+        );
+    } else {
+        // Choose the search once per table. `at` keeps the last overlapping
+        // entry, but kind lookup must retain the original first-entry rule.
+        out.extend(twins.iter().map(|(slot, ..)| {
             entries
                 .iter()
-                .copied()
-                .find(|entry| entry & 0xffff == *slot)
-        };
-        entry.map(&kind)
-    }));
+                .find(|&&entry| entry & 0xffff == *slot)
+                .map(|&entry| kind(entry))
+        }));
+    }
 }
 
 #[cfg(test)]
@@ -222,12 +234,17 @@ mod tests {
     fn overlapping_classes_keep_the_first_kind_but_viewed_uses_the_last() {
         let entries = [0x10002, 0x20002];
         let mut at = [0; 3];
-        let mut unique = true;
-        index_entry(&mut at, &mut unique, 2, 1);
-        assert!(unique);
-        index_entry(&mut at, &mut unique, 2, 2);
-        assert!(!unique);
+        let mut overlaps = 0;
+        index_entry(&mut at, &mut overlaps, 2, 1);
+        assert_eq!(overlaps, 0);
+        index_entry(&mut at, &mut overlaps, 2, 2);
+        assert_ne!(overlaps, 0);
         assert_eq!(at, [0, 0, 2]);
+        index_entry(&mut at, &mut overlaps, 0, 3);
+        assert_ne!(
+            overlaps, 0,
+            "a later distinct slot must not forget an overlap"
+        );
         let mut work = Scratch::default();
         work.twins.push((2, (), ()));
         collect_kinds(
@@ -272,9 +289,9 @@ mod tests {
             work.viewed.capacity(),
             work.kinds.capacity(),
         );
-        work.clear();
+        work.finish();
         assert_eq!(Rc::strong_count(&resource), 1);
-        assert!(work.twins.is_empty() && work.viewed.is_empty() && work.kinds.is_empty());
+        assert!(work.twins.is_empty());
         assert_eq!(
             capacities,
             (
@@ -296,5 +313,48 @@ mod tests {
             &mut work.viewed,
         );
         assert!(work.twins.is_empty() && work.viewed.is_empty() && work.kinds.is_empty());
+    }
+
+    #[test]
+    fn finish_drops_views_and_collectors_replace_retained_copy_metadata() {
+        use std::rc::Rc;
+        let view = Rc::new(());
+        let mut work = Scratch::<Rc<()>, u32>::default();
+        for _ in 0..3 {
+            collect_twins(&[0, 8], &mut work.twins, |_| {
+                Some((view.clone(), view.clone()))
+            });
+            work.viewed.push((7, 99));
+            work.kinds.push(Some(99));
+            let capacities = (
+                work.twins.capacity(),
+                work.viewed.capacity(),
+                work.kinds.capacity(),
+            );
+            assert_eq!(Rc::strong_count(&view), 5);
+            work.finish();
+            assert_eq!(Rc::strong_count(&view), 1);
+            assert!(work.twins.is_empty());
+            assert_eq!(
+                capacities,
+                (
+                    work.twins.capacity(),
+                    work.viewed.capacity(),
+                    work.kinds.capacity()
+                )
+            );
+            collect_viewed(
+                &[],
+                &[],
+                &[],
+                &[],
+                false,
+                |_| unreachable!(),
+                |e| e,
+                &mut work.viewed,
+            );
+            collect_kinds(&[], &[], true, &work.twins, |e| e, &mut work.kinds);
+            assert!(work.viewed.is_empty() && work.kinds.is_empty());
+        }
     }
 }
